@@ -50,6 +50,7 @@ MinSizeRel/
 *.swp
 *.swo
 *~
+imgui.ini
 
 # OS metadata
 .DS_Store

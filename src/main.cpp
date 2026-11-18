@@ -1,0 +1,636 @@
+#include "core/Camera.hpp"
+#include "physics/geodesic_reference.hpp"
+#include "renderer/RenderPipeline.hpp"
+#include "verification/VerifyM2.hpp"
+
+#include <glad/gl.h>
+#include <GLFW/glfw3.h>
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_opengl3.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::filesystem::path resolveResourceDir(const char* argv0, const std::string& folderName) {
+#ifdef RS_SOURCE_DIR
+    std::filesystem::path srcCandidate = std::filesystem::path(RS_SOURCE_DIR) / folderName;
+    if (std::filesystem::exists(srcCandidate)) {
+        return srcCandidate;
+    }
+#endif
+    if (argv0) {
+        std::filesystem::path exeCandidate = std::filesystem::path(argv0).parent_path() / folderName;
+        if (std::filesystem::exists(exeCandidate)) {
+            return exeCandidate;
+        }
+    }
+    return std::filesystem::current_path() / folderName;
+}
+
+double computeRmsDiffRgb(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size() || a.empty()) return -1.0;
+    double sumSq = 0.0;
+    size_t nPix = a.size() / 4;
+    for (size_t i = 0; i < nPix; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            double d = static_cast<double>(a[i * 4 + c]) - static_cast<double>(b[i * 4 + c]);
+            sumSq += d * d;
+        }
+    }
+    return std::sqrt(sumSq / static_cast<double>(nPix * 3));
+}
+
+bool runSmokeTest(rs::RenderPipeline& pipeline, rs::Camera& camera) {
+    using rs::physics::Vec3;
+    auto ray = rs::physics::initPrimaryRay<double>(
+        Vec3<double>{0.0, 0.0, 18.0},
+        Vec3<double>{0.0, 0.0, -1.0},
+        Vec3<double>{1.0, 0.0, 0.0},
+        Vec3<double>{0.0, 1.0, 0.0},
+        0.0, 0.0,
+        std::tan(30.0 * 3.14159265358979 / 180.0),
+        16.0 / 9.0
+    );
+    double lenErr = std::abs(rs::physics::length(ray.dir) - 1.0);
+    if (lenErr > 1e-12) {
+        std::cerr << "[FAIL] CPU reference ray normalization error: " << lenErr << "\n";
+        return false;
+    }
+
+    pipeline.applyPreset(rs::RuntimePreset::Realtime1080p);
+    for (int i = 0; i < 6; ++i) {
+        pipeline.renderFrame(camera, 1920, 1080);
+        glFinish();
+    }
+    const auto& tel = pipeline.telemetry();
+    std::cout << "[PASS] 1080p Interactive dispatch: "
+              << tel.renderWidth << "x" << tel.renderHeight
+              << ", kernel=" << tel.computeKernelMs << " ms"
+              << ", avgSteps=" << tel.avgStepsPerRay
+              << ", maxSteps=" << tel.maxStepsPerRay << "\n";
+
+    pipeline.applyPreset(rs::RuntimePreset::DevIGPU);
+    pipeline.renderFrame(camera, 1920, 1080);
+
+    std::filesystem::path exportDir = std::filesystem::current_path() / "exports";
+    std::filesystem::path pngPath = exportDir / "smoke_test.png";
+    std::filesystem::path hdrPath = exportDir / "smoke_test.hdr";
+
+    if (!pipeline.exportFramePng(pngPath, camera, 4)) {
+        std::cerr << "[FAIL] Failed to export PNG to " << pngPath << "\n";
+        return false;
+    }
+    if (!pipeline.exportFrameHdr(hdrPath, camera, 4)) {
+        std::cerr << "[FAIL] Failed to export HDR to " << hdrPath << "\n";
+        return false;
+    }
+    std::cout << "[PASS] Offline 4-SPP exports written:\n"
+              << "  PNG: " << pngPath << " (" << std::filesystem::file_size(pngPath) << " bytes)\n"
+              << "  HDR: " << hdrPath << " (" << std::filesystem::file_size(hdrPath) << " bytes)\n";
+    return true;
+}
+
+bool runMilestone1Verification(GLFWwindow* window, rs::RenderPipeline& pipeline, rs::Camera& camera) {
+    std::filesystem::path outDir = std::filesystem::current_path() / "exports" / "verify_m1";
+    std::filesystem::create_directories(outDir);
+
+    std::cout << "\n=== Milestone 1 Acceptance Verification ===\n";
+
+    // 1. Camera 6-DOF & Orbit Zoom Verification
+    camera.reset();
+    pipeline.config().showCalibrationSphere = true;
+    pipeline.config().renderScale = 0.5f;
+    pipeline.config().offlineAccum = false;
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+
+    std::vector<float> bufBefore;
+    int w0 = 0, h0 = 0;
+    pipeline.readBackHdrOutput(bufBefore, w0, h0);
+    float distBefore = camera.orbitDistance();
+
+    // Simulate W key zoom-in + mouse scroll zoom-in in Orbit mode
+    camera.processKeyboard(0.25f, true, false, false, false, false, false, false);
+    camera.processScroll(3.0f);
+    float distAfter = camera.orbitDistance();
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+
+    std::vector<float> bufAfter;
+    pipeline.readBackHdrOutput(bufAfter, w0, h0);
+    double orbitZoomDiff = computeRmsDiffRgb(bufBefore, bufAfter);
+    if (!(distAfter < distBefore && orbitZoomDiff > 1e-4)) {
+        std::cerr << "[FAIL] Orbit W/Scroll zoom check failed (dist "
+                  << distBefore << " -> " << distAfter << ", rmsDiff=" << orbitZoomDiff << ")\n";
+        return false;
+    }
+    std::cout << "[PASS] Orbit Camera W/Scroll zoom: orbitDistance "
+              << distBefore << " -> " << distAfter
+              << ", image RMS delta=" << orbitZoomDiff << "\n";
+
+    // Test Free-Flight 6-DOF translation & scroll FOV zoom
+    camera.setMode(rs::CameraMode::FreeFlight);
+    glm::vec3 posBefore = camera.basis().position;
+    float fovBefore = camera.fovDegrees();
+    camera.processKeyboard(0.25f, true, false, false, true, true, false, true);
+    camera.processScroll(2.0f);
+    glm::vec3 posAfter = camera.basis().position;
+    float fovAfter = camera.fovDegrees();
+    if (glm::length(posAfter - posBefore) < 0.1f || std::abs(fovAfter - fovBefore) < 0.5f) {
+        std::cerr << "[FAIL] Free-Flight 6-DOF/FOV check failed.\n";
+        return false;
+    }
+    std::cout << "[PASS] Free-Flight 6-DOF + FOV zoom: |dPos|="
+              << glm::length(posAfter - posBefore)
+              << ", FOV " << fovBefore << " -> " << fovAfter << " deg\n";
+
+    // 2. HDR Equirectangular Skybox & ACES vs Linear Clamped Check
+    camera.reset();
+    pipeline.config().showCalibrationSphere = true;
+    pipeline.config().skyboxMode = 1;
+    pipeline.config().exposure = 1.5f;
+    pipeline.config().toneMapMode = 0; // Linear Clamped
+    pipeline.exportFramePng(outDir / "m1_linear_clamped.png", camera, 4);
+    pipeline.config().toneMapMode = 1; // ACES Filmic
+    pipeline.exportFramePng(outDir / "m1_aces_filmic.png", camera, 4);
+
+    std::vector<float> hdrBuf;
+    pipeline.readBackHdrOutput(hdrBuf, w0, h0);
+    float maxRadiance = 0.0f;
+    size_t hdrAbove1Count = 0;
+    size_t totalPixels = hdrBuf.size() / 4;
+    for (size_t i = 0; i < totalPixels; ++i) {
+        float lum = std::max({hdrBuf[i * 4 + 0], hdrBuf[i * 4 + 1], hdrBuf[i * 4 + 2]});
+        maxRadiance = std::max(maxRadiance, lum);
+        if (lum * pipeline.config().exposure > 1.0f) {
+            ++hdrAbove1Count;
+        }
+    }
+    if (maxRadiance <= 1.0f || hdrAbove1Count == 0) {
+        std::cerr << "[FAIL] HDR skybox dynamic range check failed (maxRadiance=" << maxRadiance << ")\n";
+        return false;
+    }
+    std::cout << "[PASS] HDR Skybox & ACES: maxRadiance=" << maxRadiance
+              << ", pixels > 1.0 after exposure=" << hdrAbove1Count
+              << " / " << totalPixels << " (saved m1_linear_clamped.png & m1_aces_filmic.png)\n";
+
+    // 3. Offline Multi-sample Accumulation Convergence (1 SPP vs 16 SPP vs 64 SPP)
+    pipeline.config().exposure = 1.0f;
+    pipeline.config().toneMapMode = 1;
+    pipeline.exportFramePng(outDir / "m1_1spp.png", camera, 1);
+    std::vector<float> buf1;
+    pipeline.readBackHdrOutput(buf1, w0, h0);
+
+    pipeline.exportFramePng(outDir / "m1_16spp.png", camera, 16);
+    std::vector<float> buf16;
+    pipeline.readBackHdrOutput(buf16, w0, h0);
+
+    pipeline.exportFramePng(outDir / "m1_64spp.png", camera, 64);
+    std::vector<float> buf64;
+    pipeline.readBackHdrOutput(buf64, w0, h0);
+
+    double diff1To16 = computeRmsDiffRgb(buf1, buf16);
+    double diff16To64 = computeRmsDiffRgb(buf16, buf64);
+    if (!(diff1To16 > 0.0 && diff16To64 < diff1To16)) {
+        std::cerr << "[FAIL] Offline accumulation convergence check failed ("
+                  << diff1To16 << " vs " << diff16To64 << ")\n";
+        return false;
+    }
+    std::cout << "[PASS] Offline Accumulation Convergence: RMS(1->16 SPP)=" << diff1To16
+              << " > RMS(16->64 SPP)=" << diff16To64 << "\n";
+
+    // 4. Dual Performance Measurement: Kernel ms + End-to-End Full Viewport FPS (with ImGui + SwapBuffers)
+    glfwSetWindowSize(window, 1920, 1080);
+    glfwPollEvents();
+    glfwSwapInterval(0);
+
+    auto benchmarkPreset = [&](rs::RuntimePreset preset, const char* label) {
+        pipeline.applyPreset(preset);
+        for (int i = 0; i < 8; ++i) {
+            int fw = 0, fh = 0;
+            glfwGetFramebufferSize(window, &fw, &fh);
+            pipeline.renderFrame(camera, fw, fh);
+            glfwSwapBuffers(window);
+        }
+
+        const int kFrames = 60;
+        double kernelSumMs = 0.0;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kFrames; ++i) {
+            glfwPollEvents();
+            int fw = 0, fh = 0;
+            glfwGetFramebufferSize(window, &fw, &fh);
+            pipeline.renderFrame(camera, fw, fh);
+
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+            if (ImGui::Begin("Benchmark Overlay")) {
+                ImGui::Text("Benchmarking %s", label);
+            }
+            ImGui::End();
+            ImGui::Render();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+            glfwSwapBuffers(window);
+            kernelSumMs += pipeline.telemetry().computeKernelMs;
+        }
+        glFinish();
+        auto t1 = std::chrono::steady_clock::now();
+        double totalMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        double avgFrameMs = totalMs / kFrames;
+        double actualFps = 1000.0 / avgFrameMs;
+        double avgKernelMs = kernelSumMs / kFrames;
+        const auto& tel = pipeline.telemetry();
+        std::cout << "[BENCH] " << label << " (" << tel.renderWidth << "x" << tel.renderHeight << "): "
+                  << "Kernel=" << avgKernelMs << " ms | "
+                  << "Full Viewport=" << avgFrameMs << " ms (" << actualFps << " FPS)\n";
+    };
+
+    benchmarkPreset(rs::RuntimePreset::DevIGPU, "Dev-iGPU 0.5x");
+    benchmarkPreset(rs::RuntimePreset::Realtime1080p, "Realtime-1080p 1.0x");
+
+    std::cout << "=== Milestone 1 Verification Complete (Outputs in " << outDir << ") ===\n\n";
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    bool smokeTest = false;
+    bool verifyM1 = false;
+    bool verifyM2 = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
+        if (std::strcmp(argv[i], "--verify-m1") == 0) verifyM1 = true;
+        if (std::strcmp(argv[i], "--verify-m2") == 0) verifyM2 = true;
+    }
+
+    if (!glfwInit()) {
+        std::cerr << "Failed to initialize GLFW.\n";
+        return 1;
+    }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    if (smokeTest) {
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    }
+
+    // Query monitor DPI & workarea so initial window & UI scale fit high-DPI Windows laptops cleanly
+    float dpiScale = 1.0f;
+    int initWinW = 1280;
+    int initWinH = 720;
+    if (GLFWmonitor* primary = glfwGetPrimaryMonitor()) {
+        float xscale = 1.0f, yscale = 1.0f;
+        glfwGetMonitorContentScale(primary, &xscale, &yscale);
+        dpiScale = std::max(1.0f, std::max(xscale, yscale));
+
+        int wx = 0, wy = 0, ww = 1920, wh = 1080;
+        glfwGetMonitorWorkarea(primary, &wx, &wy, &ww, &wh);
+        initWinW = std::min(static_cast<int>(1280.0f * dpiScale), static_cast<int>(ww * 0.90f));
+        initWinH = std::min(static_cast<int>(720.0f * dpiScale), static_cast<int>(wh * 0.88f));
+    }
+
+    GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio — Milestone 2", nullptr, nullptr);
+    if (!window) {
+        std::cerr << "Failed to create OpenGL 4.6 window/context.\n";
+        glfwTerminate();
+        return 1;
+    }
+    glfwMakeContextCurrent(window);
+
+    if (!gladLoadGL(reinterpret_cast<GLADloadfunc>(glfwGetProcAddress))) {
+        std::cerr << "Failed to initialize GLAD (OpenGL 4.6).\n";
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    const char* glVendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    const char* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* glVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    std::cout << "GPU: " << (glVendor ? glVendor : "?") << " | "
+              << (glRenderer ? glRenderer : "?") << " | OpenGL "
+              << (glVersion ? glVersion : "?") << " | DPI Scale: " << dpiScale << "x\n";
+
+    std::filesystem::path shaderDir = resolveResourceDir(argc > 0 ? argv[0] : nullptr, "shaders");
+    std::filesystem::path assetDir = resolveResourceDir(argc > 0 ? argv[0] : nullptr, "assets");
+
+    rs::RenderPipeline pipeline(shaderDir, assetDir);
+    if (!pipeline.init()) {
+        std::cerr << "Pipeline initialization failed:\n" << pipeline.shaders().lastStatus() << "\n";
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    rs::Camera camera;
+
+    if (smokeTest) {
+        bool ok = runSmokeTest(pipeline, camera);
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return ok ? 0 : 1;
+    }
+
+    // Setup ImGui with DPI-aware crisp vector font
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui::StyleColorsDark();
+    ImGui::GetStyle().ScaleAllSizes(dpiScale);
+
+    const float baseFontPx = 17.0f * dpiScale;
+    const std::filesystem::path segoeFont("C:\\Windows\\Fonts\\segoeui.ttf");
+    if (std::filesystem::exists(segoeFont)) {
+        io.Fonts->AddFontFromFileTTF(segoeFont.string().c_str(), baseFontPx);
+    } else {
+        io.Fonts->AddFontDefault();
+        io.FontGlobalScale = dpiScale * 1.25f;
+    }
+
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 460 core");
+
+    if (verifyM1 || verifyM2) {
+        bool ok = verifyM2
+            ? rs::runMilestone2Verification(window, pipeline, camera)
+            : runMilestone1Verification(window, pipeline, camera);
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return ok ? 0 : 1;
+    }
+
+    bool vsyncEnabled = false;
+    glfwSwapInterval(0);
+
+    bool showUi = true;
+    bool prevF1 = false;
+    bool prevR = false;
+    bool dragging = false;
+    double lastMouseX = 0.0;
+    double lastMouseY = 0.0;
+    float uiFontScale = 1.0f;
+
+    char hdrPathBuf[512] = "";
+    char exportMsg[256] = "";
+    std::snprintf(hdrPathBuf, sizeof(hdrPathBuf), "%s", (assetDir / "default_skybox.hdr").string().c_str());
+
+    double smoothFps = 0.0;
+    double smoothFrameMs = 0.0;
+    auto prevTime = std::chrono::steady_clock::now();
+
+    glfwSetWindowUserPointer(window, &camera);
+    glfwSetScrollCallback(window, [](GLFWwindow* win, double /*xoff*/, double yoff) {
+        if (ImGui::GetIO().WantCaptureMouse) return;
+        auto* cam = static_cast<rs::Camera*>(glfwGetWindowUserPointer(win));
+        if (cam) {
+            cam->processScroll(static_cast<float>(yoff));
+        }
+    });
+
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - prevTime).count();
+        prevTime = now;
+        if (dt > 0.0 && dt < 1.0) {
+            double instFps = 1.0 / dt;
+            double instMs = dt * 1000.0;
+            smoothFps = (smoothFps == 0.0) ? instFps : (smoothFps * 0.92 + instFps * 0.08);
+            smoothFrameMs = (smoothFrameMs == 0.0) ? instMs : (smoothFrameMs * 0.92 + instMs * 0.08);
+        }
+
+        bool f1Down = (glfwGetKey(window, GLFW_KEY_F1) == GLFW_PRESS);
+        if (f1Down && !prevF1) showUi = !showUi;
+        prevF1 = f1Down;
+
+        bool rDown = (glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS);
+        if (rDown && !prevR && !io.WantTextInput) {
+            pipeline.reloadShaders();
+        }
+        prevR = rDown;
+
+        // Only suppress WASD/QE while actively typing into a text input box
+        if (!io.WantTextInput) {
+            bool w = glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS;
+            bool s = glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS;
+            bool a = glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS;
+            bool d = glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS;
+            bool e = glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS;
+            bool q = glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS;
+            bool shift = glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS;
+            camera.processKeyboard(static_cast<float>(dt), w, s, a, d, e, q, shift);
+        }
+
+        bool dragBtn = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) ||
+                       (camera.mode() == rs::CameraMode::Orbit &&
+                        glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
+        if (dragBtn && !io.WantCaptureMouse) {
+            double mx = 0.0, my = 0.0;
+            glfwGetCursorPos(window, &mx, &my);
+            if (!dragging) {
+                dragging = true;
+                lastMouseX = mx;
+                lastMouseY = my;
+            } else {
+                camera.processMouseDrag(static_cast<float>(mx - lastMouseX),
+                                        static_cast<float>(my - lastMouseY));
+                lastMouseX = mx;
+                lastMouseY = my;
+            }
+        } else {
+            dragging = false;
+        }
+
+        int winW = 0, winH = 0;
+        glfwGetFramebufferSize(window, &winW, &winH);
+
+        pipeline.renderFrame(camera, winW, winH);
+
+        if (showUi) {
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+
+            ImGui::SetNextWindowPos(ImVec2(14.0f * dpiScale, 14.0f * dpiScale), ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize(ImVec2(430.0f * dpiScale, 680.0f * dpiScale), ImGuiCond_FirstUseEver);
+            if (ImGui::Begin("Relativity Studio (M2 Schwarzschild & Wormhole)")) {
+                ImGui::TextWrapped("GPU: %s", glRenderer ? glRenderer : "Unknown");
+                if (ImGui::SliderFloat("UI Scale", &uiFontScale, 0.75f, 2.0f, "%.2fx")) {
+                    io.FontGlobalScale = uiFontScale;
+                }
+                ImGui::Separator();
+
+                const auto& tel = pipeline.telemetry();
+                ImGui::Text("Viewport FPS: %.1f (%.2f ms)", smoothFps, smoothFrameMs);
+                ImGui::Text("Raymarch Kernel: %.3f ms | Res: %dx%d",
+                            tel.computeKernelMs, tel.renderWidth, tel.renderHeight);
+                ImGui::Text("SPP: %d | Avg/Max Steps: %.1f / %u | Trapped: %.1f%%",
+                            tel.accumulatedSamples, tel.avgStepsPerRay, tel.maxStepsPerRay,
+                            tel.trappedFraction * 100.0);
+
+                if (ImGui::Checkbox("V-Sync", &vsyncEnabled)) {
+                    glfwSwapInterval(vsyncEnabled ? 1 : 0);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("1920x1080")) {
+                    glfwSetWindowSize(window, 1920, 1080);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("1280x720")) {
+                    glfwSetWindowSize(window, 1280, 720);
+                }
+
+                ImGui::SeparatorText("Runtime Presets & Offline Export");
+                auto& cfg = pipeline.config();
+                int presetIdx = static_cast<int>(cfg.preset);
+                if (ImGui::Combo("Preset", &presetIdx, "Dev-iGPU (0.5x)\0Realtime-1080p (1.0x)\0Offline-HQ (Accum)\0")) {
+                    pipeline.applyPreset(static_cast<rs::RuntimePreset>(presetIdx));
+                }
+                ImGui::SliderFloat("Render Scale", &cfg.renderScale, 0.25f, 1.0f, "%.2fx");
+                ImGui::Checkbox("Offline Multi-sample Accumulation", &cfg.offlineAccum);
+                if (cfg.offlineAccum) {
+                    ImGui::SliderInt("Target Offline SPP", &cfg.targetOfflineSpp, 4, 256);
+                    float prog = static_cast<float>(tel.accumulatedSamples) /
+                                 static_cast<float>(std::max(1, cfg.targetOfflineSpp));
+                    ImGui::ProgressBar(std::min(1.0f, prog));
+                }
+
+                if (ImGui::Button("Export PNG")) {
+                    auto out = std::filesystem::current_path() / "exports" / "render_m1.png";
+                    bool ok = pipeline.exportFramePng(out, camera, cfg.offlineAccum ? cfg.targetOfflineSpp : 16);
+                    std::snprintf(exportMsg, sizeof(exportMsg), "%s: %s",
+                                  ok ? "Exported PNG" : "PNG export failed", out.string().c_str());
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Export HDR")) {
+                    auto out = std::filesystem::current_path() / "exports" / "render_m1.hdr";
+                    bool ok = pipeline.exportFrameHdr(out, camera, cfg.offlineAccum ? cfg.targetOfflineSpp : 16);
+                    std::snprintf(exportMsg, sizeof(exportMsg), "%s: %s",
+                                  ok ? "Exported HDR" : "HDR export failed", out.string().c_str());
+                }
+                if (exportMsg[0] != '\0') {
+                    ImGui::TextWrapped("%s", exportMsg);
+                }
+
+                ImGui::SeparatorText("Camera (WASD+QE, Drag, Scroll)");
+                auto basis = camera.basis();
+                ImGui::Text("Pos: (%.2f, %.2f, %.2f) | Dist: %.2f",
+                            basis.position.x, basis.position.y, basis.position.z, camera.orbitDistance());
+                int camMode = static_cast<int>(camera.mode());
+                if (ImGui::Combo("Camera Mode", &camMode, "Free-Flight (6-DOF)\0Orbit\0")) {
+                    camera.setMode(static_cast<rs::CameraMode>(camMode));
+                }
+                if (ImGui::SliderFloat("FOV (deg)", &camera.fovDegMutable(), 20.0f, 110.0f)) {
+                    camera.markDirty();
+                }
+                ImGui::SliderFloat("Move Speed", &camera.moveSpeedMutable(), 0.5f, 50.0f);
+                if (camera.mode() == rs::CameraMode::Orbit) {
+                    float dist = camera.orbitDistance();
+                    if (ImGui::SliderFloat("Orbit Distance", &dist, 2.5f, 100.0f)) {
+                        camera.setOrbitDistance(dist);
+                    }
+                }
+                if (ImGui::Button("Reset Camera")) {
+                    camera.reset();
+                }
+
+                ImGui::SeparatorText("Spacetime Metric & Geodesic Solver");
+                ImGui::Combo("Metric", &cfg.metricType,
+                             "Flat Minkowski (M=0)\0Schwarzschild Black Hole\0Morris-Thorne Wormhole\0");
+                ImGui::Combo("Integrator", &cfg.integratorType,
+                             "RK4 Fixed Step\0Cash-Karp 4(5) Adaptive\0");
+                ImGui::SliderInt("Max Steps", &cfg.maxSteps, 32, 2048);
+
+                if (cfg.metricType == static_cast<int>(rs::MetricType::Schwarzschild)) {
+                    ImGui::SliderFloat("Black Hole Mass M", &cfg.bhMass, 0.2f, 3.0f, "%.2f");
+                    ImGui::Checkbox("Equatorial Accretion Disk", &cfg.diskEnabled);
+                    if (cfg.diskEnabled) {
+                        ImGui::SliderFloat("Disk Inner R", &cfg.diskInnerR, 2.5f, 12.0f, "%.2f");
+                        ImGui::SliderFloat("Disk Outer R", &cfg.diskOuterR, 8.0f, 30.0f, "%.2f");
+                        ImGui::SliderFloat("Disk Brightness", &cfg.diskBrightness, 0.2f, 6.0f, "%.2f");
+                    }
+                } else if (cfg.metricType == static_cast<int>(rs::MetricType::Wormhole)) {
+                    ImGui::SliderFloat("Throat Radius b0", &cfg.wormholeThroat, 0.5f, 6.0f, "%.2f");
+                } else {
+                    ImGui::Checkbox("Origin Calibration Sphere (R=2)", &cfg.showCalibrationSphere);
+                }
+
+                if (cfg.integratorType == static_cast<int>(rs::IntegratorType::RK4Fixed)) {
+                    ImGui::SliderFloat("Fixed Step Size", &cfg.fixedStepSize, 0.02f, 0.6f, "%.3f");
+                } else {
+                    ImGui::SliderFloat("Adaptive Tolerance", &cfg.adaptiveTol, 1e-6f, 1e-2f, "%.1e",
+                                       ImGuiSliderFlags_Logarithmic);
+                }
+
+                ImGui::SeparatorText("Scene, Environment & Post-Processing");
+                ImGui::Combo("Skybox Source", &cfg.skyboxMode, "Procedural GLSL Skybox\0Equirectangular HDR Texture\0");
+                ImGui::InputText("HDR Path", hdrPathBuf, sizeof(hdrPathBuf));
+                if (ImGui::Button("Load .hdr")) {
+                    std::string err;
+                    if (!pipeline.loadSkyboxHdr(hdrPathBuf, err)) {
+                        std::snprintf(exportMsg, sizeof(exportMsg), "%s", err.c_str());
+                    } else {
+                        std::snprintf(exportMsg, sizeof(exportMsg), "Loaded HDR skybox.");
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Use Built-in HDR")) {
+                    pipeline.useBuiltinProceduralSkybox();
+                    std::snprintf(exportMsg, sizeof(exportMsg), "Using built-in procedural HDR skybox.");
+                }
+                ImGui::TextWrapped("Active Skybox: %s", pipeline.skyboxLabel().c_str());
+
+                ImGui::SliderFloat("Celestial Grid", &cfg.gridOpacity, 0.0f, 1.0f);
+                ImGui::SliderFloat("Star / Skybox Intensity", &cfg.starIntensity, 0.1f, 5.0f);
+                ImGui::SliderFloat("Exposure", &cfg.exposure, 0.1f, 5.0f);
+                ImGui::Combo("Tone Mapping", &cfg.toneMapMode, "Linear Clamped\0ACES Filmic\0");
+                ImGui::Combo("Diagnostic View", &cfg.debugView, "Beauty\0Ray Direction RGB\0Step-count Heatmap\0");
+
+                ImGui::Separator();
+                if (ImGui::Button("Reload Shaders (R)")) {
+                    pipeline.reloadShaders();
+                }
+                ImGui::SameLine();
+                ImGui::TextColored(
+                    pipeline.shaders().lastSucceeded() ? ImVec4(0.3f, 0.9f, 0.4f, 1.0f)
+                                                       : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                    "%s", pipeline.shaders().lastSucceeded() ? "OK" : "ERROR"
+                );
+                ImGui::TextWrapped("%s", pipeline.shaders().lastStatus().c_str());
+            }
+            ImGui::End();
+
+            ImGui::Render();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        }
+
+        glfwSwapBuffers(window);
+    }
+
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}

@@ -1,0 +1,408 @@
+#include "renderer/RenderPipeline.hpp"
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace rs {
+
+namespace {
+
+glm::vec3 acesFilmicCpu(const glm::vec3& x) {
+    constexpr float a = 2.51f;
+    constexpr float b = 0.03f;
+    constexpr float c = 2.43f;
+    constexpr float d = 0.59f;
+    constexpr float e = 0.14f;
+    glm::vec3 num = x * (a * x + b);
+    glm::vec3 den = x * (c * x + d) + e;
+    return glm::clamp(num / den, 0.0f, 1.0f);
+}
+
+float linearToSrgbChannel(float c) {
+    c = std::clamp(c, 0.0f, 1.0f);
+    return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+}
+
+bool configRequiresAccumReset(const RenderConfig& a, const RenderConfig& b) {
+    return a.offlineAccum != b.offlineAccum ||
+           a.skyboxMode != b.skyboxMode ||
+           a.debugView != b.debugView ||
+           a.showCalibrationSphere != b.showCalibrationSphere ||
+           a.metricType != b.metricType ||
+           a.integratorType != b.integratorType ||
+           a.maxSteps != b.maxSteps ||
+           a.diskEnabled != b.diskEnabled ||
+           std::abs(a.gridOpacity - b.gridOpacity) > 1e-5f ||
+           std::abs(a.starIntensity - b.starIntensity) > 1e-5f ||
+           std::abs(a.renderScale - b.renderScale) > 1e-5f ||
+           std::abs(a.bhMass - b.bhMass) > 1e-5f ||
+           std::abs(a.wormholeThroat - b.wormholeThroat) > 1e-5f ||
+           std::abs(a.escapeRadius - b.escapeRadius) > 1e-5f ||
+           std::abs(a.spinA - b.spinA) > 1e-5f ||
+           std::abs(a.fixedStepSize - b.fixedStepSize) > 1e-6f ||
+           std::abs(a.adaptiveTol - b.adaptiveTol) > 1e-8f ||
+           std::abs(a.minStepSize - b.minStepSize) > 1e-7f ||
+           std::abs(a.maxStepSize - b.maxStepSize) > 1e-5f ||
+           std::abs(a.diskInnerR - b.diskInnerR) > 1e-5f ||
+           std::abs(a.diskOuterR - b.diskOuterR) > 1e-5f ||
+           std::abs(a.diskBaseTemp - b.diskBaseTemp) > 1e-2f ||
+           std::abs(a.diskBrightness - b.diskBrightness) > 1e-5f;
+}
+
+} // namespace
+
+RenderPipeline::RenderPipeline(std::filesystem::path shaderDir, std::filesystem::path assetDir)
+    : assetDir_(std::move(assetDir)),
+      shaders_(std::move(shaderDir)) {}
+
+RenderPipeline::~RenderPipeline() {
+    if (emptyVao_ != 0) {
+        glDeleteVertexArrays(1, &emptyVao_);
+        emptyVao_ = 0;
+    }
+}
+
+bool RenderPipeline::init() {
+    glCreateVertexArrays(1, &emptyVao_);
+
+    cameraUbo_.create(0);
+    settingsUbo_.create(1);
+    physicsUbo_.create(3);
+    statsBuffer_.create(2);
+    kernelTimer_.init();
+
+    if (!shaders_.loadComputeProgram("raymarch", "raymarch.comp")) {
+        return false;
+    }
+    if (!shaders_.loadGraphicsProgram("present", "fullscreen.vert", "tonemap_present.frag")) {
+        return false;
+    }
+
+    std::filesystem::path defaultHdr = assetDir_ / "default_skybox.hdr";
+    std::string err;
+    if (std::filesystem::exists(defaultHdr) &&
+        skyboxTex_.loadHdrEquirectangular(defaultHdr.string(), err)) {
+        config_.skyboxMode = 1;
+    } else {
+        skyboxTex_.createProceduralHdrSkybox(1024, 512);
+        config_.skyboxMode = 1;
+    }
+
+    std::filesystem::path universeBHdr = assetDir_ / "universe_b.hdr";
+    if (!std::filesystem::exists(universeBHdr) ||
+        !skyboxBTex_.loadHdrEquirectangular(universeBHdr.string(), err)) {
+        skyboxBTex_.createProceduralUniverseBSkybox(1024, 512);
+    }
+
+    applyPreset(RuntimePreset::DevIGPU);
+    prevConfig_ = config_;
+    return true;
+}
+
+void RenderPipeline::applyPreset(RuntimePreset preset) {
+    config_.preset = preset;
+    switch (preset) {
+        case RuntimePreset::DevIGPU:
+            config_.renderScale = 0.5f;
+            config_.offlineAccum = false;
+            config_.maxSteps = 220;
+            config_.adaptiveTol = 3e-4f;
+            config_.fixedStepSize = 0.14f;
+            break;
+        case RuntimePreset::Realtime1080p:
+            config_.renderScale = 1.0f;
+            config_.offlineAccum = false;
+            config_.maxSteps = 260;
+            config_.adaptiveTol = 1e-4f;
+            config_.fixedStepSize = 0.12f;
+            break;
+        case RuntimePreset::OfflineHQ:
+            config_.renderScale = 1.0f;
+            config_.offlineAccum = true;
+            config_.maxSteps = 1024;
+            config_.adaptiveTol = 1e-6f;
+            config_.fixedStepSize = 0.05f;
+            if (config_.targetOfflineSpp < 16) {
+                config_.targetOfflineSpp = 64;
+            }
+            break;
+    }
+    resetAccumulation();
+}
+
+void RenderPipeline::resetAccumulation() {
+    accumCount_ = 0;
+    accumTex_.clearZero();
+}
+
+bool RenderPipeline::reloadShaders() {
+    bool ok = shaders_.reloadAll();
+    if (ok) {
+        resetAccumulation();
+    }
+    return ok;
+}
+
+bool RenderPipeline::loadSkyboxHdr(const std::string& path, std::string& outError) {
+    if (!skyboxTex_.loadHdrEquirectangular(path, outError)) {
+        return false;
+    }
+    config_.skyboxMode = 1;
+    resetAccumulation();
+    return true;
+}
+
+void RenderPipeline::useBuiltinProceduralSkybox() {
+    skyboxTex_.createProceduralHdrSkybox(1024, 512);
+    config_.skyboxMode = 1;
+    resetAccumulation();
+}
+
+void RenderPipeline::ensureRenderTargetSize(int width, int height) {
+    int rw = std::max(1, static_cast<int>(std::round(static_cast<float>(width) * config_.renderScale)));
+    int rh = std::max(1, static_cast<int>(std::round(static_cast<float>(height) * config_.renderScale)));
+    if (rw != accumTex_.width() || rh != accumTex_.height()) {
+        accumTex_.createRgba32f(rw, rh, GL_LINEAR, GL_CLAMP_TO_EDGE);
+        hdrOutTex_.createRgba32f(rw, rh, GL_LINEAR, GL_CLAMP_TO_EDGE);
+        accumCount_ = 0;
+    }
+}
+
+void RenderPipeline::dispatchComputePass(const Camera& camera) {
+    int rw = accumTex_.width();
+    int rh = accumTex_.height();
+
+    CameraBasis basis = camera.basis();
+    CameraUBO camData{};
+    camData.posTanHalfFov = glm::vec4(basis.position, basis.tanHalfFov);
+    camData.forwardAspect = glm::vec4(basis.forward, basis.aspect);
+    camData.rightPad = glm::vec4(basis.right, 0.0f);
+    camData.upPad = glm::vec4(basis.up, 0.0f);
+    camData.betaPad = glm::vec4(camera.beta(), 0.0f);
+    cameraUbo_.update(camData);
+
+    RenderSettingsUBO setData{};
+    setData.resolutionAccum = glm::ivec4(rw, rh, frameIndex_, accumCount_);
+    setData.modeFlags = glm::ivec4(config_.skyboxMode,
+                                   config_.debugView,
+                                   config_.toneMapMode,
+                                   config_.offlineAccum ? 1 : 0);
+    setData.postParams = glm::vec4(config_.exposure,
+                                   config_.gridOpacity,
+                                   config_.starIntensity,
+                                   config_.showCalibrationSphere ? 1.0f : 0.0f);
+    settingsUbo_.update(setData);
+
+    PhysicsUBO physData{};
+    physData.metricConfig = glm::ivec4(config_.metricType,
+                                       config_.integratorType,
+                                       config_.maxSteps,
+                                       config_.diskEnabled ? 1 : 0);
+    physData.metricParams = glm::vec4(config_.bhMass,
+                                      config_.wormholeThroat,
+                                      config_.escapeRadius,
+                                      config_.spinA);
+    physData.solverParams = glm::vec4(config_.fixedStepSize,
+                                      config_.adaptiveTol,
+                                      config_.minStepSize,
+                                      config_.maxStepSize);
+    physData.diskParams = glm::vec4(config_.diskInnerR,
+                                    config_.diskOuterR,
+                                    config_.diskBaseTemp,
+                                    config_.diskBrightness);
+    physicsUbo_.update(physData);
+
+    if (frameIndex_ > 0) {
+        RayStatsGPU prevStats = statsBuffer_.readBack();
+        if (prevStats.rayCount > 0) {
+            telemetry_.avgStepsPerRay =
+                static_cast<double>(prevStats.totalSteps) / static_cast<double>(prevStats.rayCount);
+            telemetry_.maxStepsPerRay = prevStats.maxSteps;
+            telemetry_.trappedFraction =
+                static_cast<double>(prevStats.trappedCount) / static_cast<double>(prevStats.rayCount);
+        }
+    }
+    statsBuffer_.reset();
+
+    GLuint prog = shaders_.getProgram("raymarch");
+    if (prog == 0) return;
+
+    glUseProgram(prog);
+    glBindImageTexture(0, accumTex_.handle(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F);
+    glBindImageTexture(1, hdrOutTex_.handle(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+    glBindTextureUnit(2, skyboxTex_.handle());
+    glBindTextureUnit(3, skyboxBTex_.handle());
+
+    GLuint groupsX = static_cast<GLuint>((rw + 15) / 16);
+    GLuint groupsY = static_cast<GLuint>((rh + 15) / 16);
+
+    kernelTimer_.begin();
+    glDispatchCompute(groupsX, groupsY, 1);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                    GL_TEXTURE_FETCH_BARRIER_BIT |
+                    GL_SHADER_STORAGE_BARRIER_BIT);
+    kernelTimer_.end();
+
+    telemetry_.computeKernelMs = kernelTimer_.lastElapsedMs();
+    telemetry_.renderWidth = rw;
+    telemetry_.renderHeight = rh;
+
+    if (config_.offlineAccum) {
+        ++accumCount_;
+    } else {
+        accumCount_ = 1;
+    }
+    telemetry_.accumulatedSamples = accumCount_;
+    ++frameIndex_;
+}
+
+void RenderPipeline::renderFrame(Camera& camera, int windowWidth, int windowHeight) {
+    if (windowWidth <= 0 || windowHeight <= 0) return;
+
+    camera.setAspect(static_cast<float>(windowWidth) / static_cast<float>(windowHeight));
+    ensureRenderTargetSize(windowWidth, windowHeight);
+
+    if (camera.isDirty() || configRequiresAccumReset(config_, prevConfig_)) {
+        resetAccumulation();
+        camera.clearDirty();
+        prevConfig_ = config_;
+    }
+
+    bool shouldTrace = !config_.offlineAccum || (accumCount_ < config_.targetOfflineSpp);
+    if (shouldTrace) {
+        dispatchComputePass(camera);
+    }
+
+    glViewport(0, 0, windowWidth, windowHeight);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    GLuint presentProg = shaders_.getProgram("present");
+    if (presentProg != 0) {
+        RenderSettingsUBO setData{};
+        setData.resolutionAccum = glm::ivec4(hdrOutTex_.width(), hdrOutTex_.height(), frameIndex_, accumCount_);
+        setData.modeFlags = glm::ivec4(config_.skyboxMode,
+                                       config_.debugView,
+                                       config_.toneMapMode,
+                                       config_.offlineAccum ? 1 : 0);
+        setData.postParams = glm::vec4(config_.exposure,
+                                       config_.gridOpacity,
+                                       config_.starIntensity,
+                                       config_.showCalibrationSphere ? 1.0f : 0.0f);
+        settingsUbo_.update(setData);
+
+        glUseProgram(presentProg);
+        glBindTextureUnit(0, hdrOutTex_.handle());
+        glBindVertexArray(emptyVao_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+}
+
+void RenderPipeline::renderMultiSampleBatch(Camera& camera, int targetSpp) {
+    bool savedOffline = config_.offlineAccum;
+    config_.offlineAccum = true;
+    resetAccumulation();
+
+    int count = std::max(1, targetSpp);
+    for (int i = 0; i < count; ++i) {
+        dispatchComputePass(camera);
+    }
+    glFinish();
+
+    config_.offlineAccum = savedOffline;
+    prevConfig_ = config_;
+}
+
+bool RenderPipeline::exportFrameHdr(const std::filesystem::path& outputPath, Camera& camera, int spp) {
+    if (hdrOutTex_.width() <= 0 || hdrOutTex_.height() <= 0) return false;
+    if (outputPath.has_parent_path()) {
+        std::filesystem::create_directories(outputPath.parent_path());
+    }
+
+    if (!config_.offlineAccum || accumCount_ < spp) {
+        renderMultiSampleBatch(camera, spp);
+    } else {
+        glFinish();
+    }
+
+    std::vector<float> rgba;
+    if (!hdrOutTex_.readBackRgba32f(rgba)) return false;
+
+    int w = hdrOutTex_.width();
+    int h = hdrOutTex_.height();
+    std::vector<float> rgbFlipped(static_cast<size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y) {
+        int srcY = h - 1 - y;
+        for (int x = 0; x < w; ++x) {
+            size_t srcIdx = (static_cast<size_t>(srcY) * w + x) * 4;
+            size_t dstIdx = (static_cast<size_t>(y) * w + x) * 3;
+            rgbFlipped[dstIdx + 0] = rgba[srcIdx + 0];
+            rgbFlipped[dstIdx + 1] = rgba[srcIdx + 1];
+            rgbFlipped[dstIdx + 2] = rgba[srcIdx + 2];
+        }
+    }
+
+    return stbi_write_hdr(outputPath.string().c_str(), w, h, 3, rgbFlipped.data()) != 0;
+}
+
+bool RenderPipeline::exportFramePng(const std::filesystem::path& outputPath, Camera& camera, int spp) {
+    if (hdrOutTex_.width() <= 0 || hdrOutTex_.height() <= 0) return false;
+    if (outputPath.has_parent_path()) {
+        std::filesystem::create_directories(outputPath.parent_path());
+    }
+
+    if (!config_.offlineAccum || accumCount_ < spp) {
+        renderMultiSampleBatch(camera, spp);
+    } else {
+        glFinish();
+    }
+
+    std::vector<float> rgba;
+    if (!hdrOutTex_.readBackRgba32f(rgba)) return false;
+
+    int w = hdrOutTex_.width();
+    int h = hdrOutTex_.height();
+    std::vector<std::uint8_t> pngData(static_cast<size_t>(w) * h * 3);
+
+    for (int y = 0; y < h; ++y) {
+        int srcY = h - 1 - y;
+        for (int x = 0; x < w; ++x) {
+            size_t srcIdx = (static_cast<size_t>(srcY) * w + x) * 4;
+            size_t dstIdx = (static_cast<size_t>(y) * w + x) * 3;
+
+            glm::vec3 hdr(rgba[srcIdx + 0], rgba[srcIdx + 1], rgba[srcIdx + 2]);
+            glm::vec3 outCol;
+            if (config_.debugView != 0) {
+                outCol = glm::clamp(hdr, 0.0f, 1.0f);
+            } else {
+                glm::vec3 exposed = hdr * config_.exposure;
+                glm::vec3 mapped = (config_.toneMapMode == 1)
+                    ? acesFilmicCpu(exposed)
+                    : glm::clamp(exposed, 0.0f, 1.0f);
+                outCol = glm::vec3(linearToSrgbChannel(mapped.r),
+                                   linearToSrgbChannel(mapped.g),
+                                   linearToSrgbChannel(mapped.b));
+            }
+            pngData[dstIdx + 0] = static_cast<std::uint8_t>(std::round(outCol.r * 255.0f));
+            pngData[dstIdx + 1] = static_cast<std::uint8_t>(std::round(outCol.g * 255.0f));
+            pngData[dstIdx + 2] = static_cast<std::uint8_t>(std::round(outCol.b * 255.0f));
+        }
+    }
+
+    return stbi_write_png(outputPath.string().c_str(), w, h, 3, pngData.data(), w * 3) != 0;
+}
+
+bool RenderPipeline::readBackHdrOutput(std::vector<float>& outRgba, int& outW, int& outH) const {
+    outW = hdrOutTex_.width();
+    outH = hdrOutTex_.height();
+    return hdrOutTex_.readBackRgba32f(outRgba);
+}
+
+} // namespace rs
