@@ -19,7 +19,14 @@ enum class RuntimePreset : int {
 enum class MetricType : int {
     Flat = 0,
     Schwarzschild = 1,
-    Wormhole = 2
+    Wormhole = 2,
+    Kerr = 3
+};
+
+enum class SpectralMode : int {
+    NaiveRGB = 0,
+    SpectralLUT = 1,
+    DirectSpectral = 2
 };
 
 enum class IntegratorType : int {
@@ -34,7 +41,7 @@ struct RenderConfig {
     int targetOfflineSpp = 64;
 
     int skyboxMode = 1;       // 0 = Procedural, 1 = Equirectangular HDR Texture
-    int debugView = 0;        // 0 = Beauty, 1 = Ray Dir, 2 = Step Heatmap
+    int debugView = 0;        // 0 = Beauty, 1 = Ray Dir, 2 = Step Heatmap, 3 = g-Factor Redshift Map
     int toneMapMode = 1;      // 0 = Linear Clamped, 1 = ACES Filmic
     float exposure = 1.0f;
     float gridOpacity = 0.12f;
@@ -54,13 +61,18 @@ struct RenderConfig {
 
     float fixedStepSize = 0.12f;
     float adaptiveTol = 2e-4f;
-    float minStepSize = 5e-4f;
+    float minStepSize = 1e-5f;
     float maxStepSize = 1.6f;
 
     float diskInnerR = 6.0f;
     float diskOuterR = 16.0f;
     float diskBaseTemp = 6500.0f;
     float diskBrightness = 2.2f;
+
+    // Relativistic Radiative Transfer, Spectral & Kinematics (Milestone 3)
+    bool beamingEnabled = true;
+    int spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
+    bool aberrationEnabled = true;
 };
 
 struct RenderTelemetry {
@@ -122,6 +134,7 @@ private:
     Texture2D hdrOutTex_;
     Texture2D skyboxTex_;
     Texture2D skyboxBTex_;
+    Texture2D blackbodyLutTex_;
 
     GLuint emptyVao_ = 0;
     int frameIndex_ = 0;

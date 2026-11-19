@@ -64,6 +64,23 @@ void Texture2D::createRgba32f(int width, int height, GLenum filter, GLenum wrap)
     clearZero();
 }
 
+void Texture2D::createFromRgba32fData(int width, int height, const float* data, GLenum filter, GLenum wrap) {
+    destroy();
+    width_ = std::max(1, width);
+    height_ = std::max(1, height);
+    loadedPath_ = "<memory RGBA32F texture>";
+
+    glCreateTextures(GL_TEXTURE_2D, 1, &handle_);
+    glTextureStorage2D(handle_, 1, GL_RGBA32F, width_, height_);
+    if (data) {
+        glTextureSubImage2D(handle_, 0, 0, 0, width_, height_, GL_RGBA, GL_FLOAT, data);
+    }
+    glTextureParameteri(handle_, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_S, static_cast<GLint>(wrap));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_T, static_cast<GLint>(wrap));
+}
+
 void Texture2D::clearZero() const {
     if (handle_ == 0) return;
     const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};

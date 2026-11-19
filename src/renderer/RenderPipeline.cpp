@@ -1,4 +1,5 @@
 #include "renderer/RenderPipeline.hpp"
+#include "physics/SpectrumLUT.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -39,6 +40,9 @@ bool configRequiresAccumReset(const RenderConfig& a, const RenderConfig& b) {
            a.integratorType != b.integratorType ||
            a.maxSteps != b.maxSteps ||
            a.diskEnabled != b.diskEnabled ||
+           a.beamingEnabled != b.beamingEnabled ||
+           a.spectralMode != b.spectralMode ||
+           a.aberrationEnabled != b.aberrationEnabled ||
            std::abs(a.gridOpacity - b.gridOpacity) > 1e-5f ||
            std::abs(a.starIntensity - b.starIntensity) > 1e-5f ||
            std::abs(a.renderScale - b.renderScale) > 1e-5f ||
@@ -101,6 +105,9 @@ bool RenderPipeline::init() {
         skyboxBTex_.createProceduralUniverseBSkybox(1024, 512);
     }
 
+    auto lutPixels = physics::buildBlackbodyLutRgba32f(512, 800.0f, 40000.0f);
+    blackbodyLutTex_.createFromRgba32fData(512, 1, lutPixels.data(), GL_LINEAR, GL_CLAMP_TO_EDGE);
+
     applyPreset(RuntimePreset::DevIGPU);
     prevConfig_ = config_;
     return true;
@@ -115,6 +122,7 @@ void RenderPipeline::applyPreset(RuntimePreset preset) {
             config_.maxSteps = 220;
             config_.adaptiveTol = 3e-4f;
             config_.fixedStepSize = 0.14f;
+            config_.spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
             break;
         case RuntimePreset::Realtime1080p:
             config_.renderScale = 1.0f;
@@ -122,6 +130,7 @@ void RenderPipeline::applyPreset(RuntimePreset preset) {
             config_.maxSteps = 260;
             config_.adaptiveTol = 1e-4f;
             config_.fixedStepSize = 0.12f;
+            config_.spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
             break;
         case RuntimePreset::OfflineHQ:
             config_.renderScale = 1.0f;
@@ -129,6 +138,7 @@ void RenderPipeline::applyPreset(RuntimePreset preset) {
             config_.maxSteps = 1024;
             config_.adaptiveTol = 1e-6f;
             config_.fixedStepSize = 0.05f;
+            config_.spectralMode = static_cast<int>(SpectralMode::DirectSpectral);
             if (config_.targetOfflineSpp < 16) {
                 config_.targetOfflineSpp = 64;
             }
@@ -217,6 +227,10 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
                                     config_.diskOuterR,
                                     config_.diskBaseTemp,
                                     config_.diskBrightness);
+    physData.relativityFlags = glm::ivec4(config_.beamingEnabled ? 1 : 0,
+                                          config_.spectralMode,
+                                          config_.aberrationEnabled ? 1 : 0,
+                                          0);
     physicsUbo_.update(physData);
 
     if (frameIndex_ > 0) {
@@ -239,6 +253,7 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
     glBindImageTexture(1, hdrOutTex_.handle(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
     glBindTextureUnit(2, skyboxTex_.handle());
     glBindTextureUnit(3, skyboxBTex_.handle());
+    glBindTextureUnit(4, blackbodyLutTex_.handle());
 
     GLuint groupsX = static_cast<GLuint>((rw + 15) / 16);
     GLuint groupsY = static_cast<GLuint>((rh + 15) / 16);

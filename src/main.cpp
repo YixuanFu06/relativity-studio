@@ -1,7 +1,9 @@
 #include "core/Camera.hpp"
+#include "physics/SpectrumLUT.hpp"
 #include "physics/geodesic_reference.hpp"
 #include "renderer/RenderPipeline.hpp"
 #include "verification/VerifyM2.hpp"
+#include "verification/VerifyM3.hpp"
 
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
@@ -270,10 +272,12 @@ int main(int argc, char** argv) {
     bool smokeTest = false;
     bool verifyM1 = false;
     bool verifyM2 = false;
+    bool verifyM3 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
         if (std::strcmp(argv[i], "--verify-m1") == 0) verifyM1 = true;
         if (std::strcmp(argv[i], "--verify-m2") == 0) verifyM2 = true;
+        if (std::strcmp(argv[i], "--verify-m3") == 0) verifyM3 = true;
     }
 
     if (!glfwInit()) {
@@ -303,7 +307,7 @@ int main(int argc, char** argv) {
         initWinH = std::min(static_cast<int>(720.0f * dpiScale), static_cast<int>(wh * 0.88f));
     }
 
-    GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio — Milestone 2", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio — Milestone 3", nullptr, nullptr);
     if (!window) {
         std::cerr << "Failed to create OpenGL 4.6 window/context.\n";
         glfwTerminate();
@@ -365,10 +369,12 @@ int main(int argc, char** argv) {
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 460 core");
 
-    if (verifyM1 || verifyM2) {
-        bool ok = verifyM2
-            ? rs::runMilestone2Verification(window, pipeline, camera)
-            : runMilestone1Verification(window, pipeline, camera);
+    if (verifyM1 || verifyM2 || verifyM3) {
+        bool ok = verifyM3
+            ? rs::runMilestone3Verification(window, pipeline, camera)
+            : (verifyM2
+                ? rs::runMilestone2Verification(window, pipeline, camera)
+                : runMilestone1Verification(window, pipeline, camera));
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
@@ -387,6 +393,7 @@ int main(int argc, char** argv) {
     double lastMouseX = 0.0;
     double lastMouseY = 0.0;
     float uiFontScale = 1.0f;
+    float observerBetaFwd = 0.0f;
 
     char hdrPathBuf[512] = "";
     char exportMsg[256] = "";
@@ -463,6 +470,7 @@ int main(int argc, char** argv) {
         int winW = 0, winH = 0;
         glfwGetFramebufferSize(window, &winW, &winH);
 
+        camera.setBeta(camera.basis().forward * observerBetaFwd);
         pipeline.renderFrame(camera, winW, winH);
 
         if (showUi) {
@@ -472,7 +480,7 @@ int main(int argc, char** argv) {
 
             ImGui::SetNextWindowPos(ImVec2(14.0f * dpiScale, 14.0f * dpiScale), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(430.0f * dpiScale, 680.0f * dpiScale), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("Relativity Studio (M2 Schwarzschild & Wormhole)")) {
+            if (ImGui::Begin("Relativity Studio (M3 Kerr, Spectral & Kinematics)")) {
                 ImGui::TextWrapped("GPU: %s", glRenderer ? glRenderer : "Unknown");
                 if (ImGui::SliderFloat("UI Scale", &uiFontScale, 0.75f, 2.0f, "%.2fx")) {
                     io.FontGlobalScale = uiFontScale;
@@ -550,23 +558,45 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (ImGui::Button("Reset Camera")) {
+                    observerBetaFwd = 0.0f;
                     camera.reset();
                 }
+                ImGui::Checkbox("Relativistic Aberration", &cfg.aberrationEnabled);
+                ImGui::SliderFloat("Observer Beta (v/c)", &observerBetaFwd, -0.95f, 0.95f, "%.2fc");
+                if (ImGui::Button("0.0c")) observerBetaFwd = 0.0f;
+                ImGui::SameLine();
+                if (ImGui::Button("0.5c")) observerBetaFwd = 0.5f;
+                ImGui::SameLine();
+                if (ImGui::Button("0.9c")) observerBetaFwd = 0.9f;
 
                 ImGui::SeparatorText("Spacetime Metric & Geodesic Solver");
                 ImGui::Combo("Metric", &cfg.metricType,
-                             "Flat Minkowski (M=0)\0Schwarzschild Black Hole\0Morris-Thorne Wormhole\0");
+                             "Flat Minkowski (M=0)\0Schwarzschild Black Hole\0Morris-Thorne Wormhole\0Kerr Spinning Black Hole\0");
                 ImGui::Combo("Integrator", &cfg.integratorType,
                              "RK4 Fixed Step\0Cash-Karp 4(5) Adaptive\0");
                 ImGui::SliderInt("Max Steps", &cfg.maxSteps, 32, 2048);
 
-                if (cfg.metricType == static_cast<int>(rs::MetricType::Schwarzschild)) {
+                if (cfg.metricType == static_cast<int>(rs::MetricType::Schwarzschild) ||
+                    cfg.metricType == static_cast<int>(rs::MetricType::Kerr)) {
                     ImGui::SliderFloat("Black Hole Mass M", &cfg.bhMass, 0.2f, 3.0f, "%.2f");
+                    if (cfg.metricType == static_cast<int>(rs::MetricType::Kerr)) {
+                        float maxSpin = 0.995f * cfg.bhMass;
+                        ImGui::SliderFloat("Spin a", &cfg.spinA, -maxSpin, maxSpin, "%.3f");
+                        ImGui::SameLine();
+                        if (ImGui::Button("ISCO")) {
+                            cfg.diskInnerR = static_cast<float>(
+                                rs::physics::kerrProgradeIsco(cfg.bhMass, cfg.spinA));
+                        }
+                    }
                     ImGui::Checkbox("Equatorial Accretion Disk", &cfg.diskEnabled);
                     if (cfg.diskEnabled) {
-                        ImGui::SliderFloat("Disk Inner R", &cfg.diskInnerR, 2.5f, 12.0f, "%.2f");
+                        ImGui::SliderFloat("Disk Inner R", &cfg.diskInnerR, 1.2f, 12.0f, "%.2f");
                         ImGui::SliderFloat("Disk Outer R", &cfg.diskOuterR, 8.0f, 30.0f, "%.2f");
+                        ImGui::SliderFloat("Disk Base Temp (K)", &cfg.diskBaseTemp, 2000.0f, 15000.0f, "%.0f");
                         ImGui::SliderFloat("Disk Brightness", &cfg.diskBrightness, 0.2f, 6.0f, "%.2f");
+                        ImGui::Checkbox("Relativistic g^4 Beaming", &cfg.beamingEnabled);
+                        ImGui::Combo("Spectral Pipeline", &cfg.spectralMode,
+                                     "Naive RGB Approx\0Spectral CIE LUT (Real-time)\0Direct 380-780nm (Offline)\0");
                     }
                 } else if (cfg.metricType == static_cast<int>(rs::MetricType::Wormhole)) {
                     ImGui::SliderFloat("Throat Radius b0", &cfg.wormholeThroat, 0.5f, 6.0f, "%.2f");
@@ -603,7 +633,8 @@ int main(int argc, char** argv) {
                 ImGui::SliderFloat("Star / Skybox Intensity", &cfg.starIntensity, 0.1f, 5.0f);
                 ImGui::SliderFloat("Exposure", &cfg.exposure, 0.1f, 5.0f);
                 ImGui::Combo("Tone Mapping", &cfg.toneMapMode, "Linear Clamped\0ACES Filmic\0");
-                ImGui::Combo("Diagnostic View", &cfg.debugView, "Beauty\0Ray Direction RGB\0Step-count Heatmap\0");
+                ImGui::Combo("Diagnostic View", &cfg.debugView,
+                             "Beauty\0Ray Direction RGB\0Step-count Heatmap\0g-Factor Redshift Map\0");
 
                 ImGui::Separator();
                 if (ImGui::Button("Reload Shaders (R)")) {

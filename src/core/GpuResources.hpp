@@ -27,12 +27,13 @@ struct alignas(16) RenderSettingsUBO {
 static_assert(sizeof(RenderSettingsUBO) == 48 && sizeof(RenderSettingsUBO) % 16 == 0);
 
 struct alignas(16) PhysicsUBO {
-    glm::ivec4 metricConfig{1, 1, 256, 1};       // x=metric(0=Flat,1=Schwarzschild,2=Wormhole), y=integrator(0=RK4,1=CashKarp), z=maxSteps, w=diskEnabled
+    glm::ivec4 metricConfig{1, 1, 256, 1};       // x=metric(0=Flat,1=Schwarzschild,2=Wormhole,3=Kerr), y=integrator(0=RK4,1=CashKarp), z=maxSteps, w=diskEnabled
     glm::vec4 metricParams{1.0f, 2.2f, 60.0f, 0.0f}; // x=M, y=wormhole b0, z=escapeRadius, w=spinA
     glm::vec4 solverParams{0.12f, 1e-3f, 5e-4f, 2.5f}; // x=fixedStep, y=adaptiveTol, z=minStep, w=maxStep
     glm::vec4 diskParams{6.0f, 18.0f, 6500.0f, 2.2f}; // x=innerR, y=outerR, z=baseTemp, w=brightness
+    glm::ivec4 relativityFlags{1, 1, 1, 0};      // x=beamingEnabled, y=spectralMode(0=Naive,1=LUT,2=Direct), z=aberrationEnabled, w=pad
 };
-static_assert(sizeof(PhysicsUBO) == 64 && sizeof(PhysicsUBO) % 16 == 0);
+static_assert(sizeof(PhysicsUBO) == 80 && sizeof(PhysicsUBO) % 16 == 0);
 
 struct alignas(16) RayStatsGPU {
     std::uint32_t totalSteps = 0;
@@ -112,6 +113,7 @@ public:
     Texture2D& operator=(const Texture2D&) = delete;
 
     void createRgba32f(int width, int height, GLenum filter = GL_LINEAR, GLenum wrap = GL_CLAMP_TO_EDGE);
+    void createFromRgba32fData(int width, int height, const float* data, GLenum filter = GL_LINEAR, GLenum wrap = GL_CLAMP_TO_EDGE);
     void clearZero() const;
     bool loadHdrEquirectangular(const std::string& path, std::string& outError);
     void createProceduralHdrSkybox(int width = 1024, int height = 512);

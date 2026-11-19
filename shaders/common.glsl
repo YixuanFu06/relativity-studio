@@ -15,10 +15,11 @@ layout(std140, binding = 1) uniform RenderSettingsUBO {
 };
 
 layout(std140, binding = 3) uniform PhysicsUBO {
-    ivec4 uMetricConfig; // x = metric (0=Flat, 1=Schwarzschild, 2=Wormhole), y = integrator (0=RK4, 1=CashKarp), z = maxSteps, w = diskEnabled
-    vec4  uMetricParams; // x = bhMass (M), y = wormholeThroat (b0), z = escapeRadius, w = spinA
-    vec4  uSolverParams; // x = fixedStep, y = adaptiveTol, z = minStep, w = maxStep
-    vec4  uDiskParams;   // x = innerR, y = outerR, z = baseTemp, w = brightness
+    ivec4 uMetricConfig;     // x = metric (0=Flat, 1=Schwarzschild, 2=Wormhole, 3=Kerr), y = integrator (0=RK4, 1=CashKarp), z = maxSteps, w = diskEnabled
+    vec4  uMetricParams;     // x = bhMass (M), y = wormholeThroat (b0), z = escapeRadius, w = spinA
+    vec4  uSolverParams;     // x = fixedStep, y = adaptiveTol, z = minStep, w = maxStep
+    vec4  uDiskParams;       // x = innerR, y = outerR, z = baseTemp, w = brightness
+    ivec4 uRelativityFlags;  // x = beamingEnabled, y = spectralMode (0=NaiveRGB, 1=SpectralLUT, 2=DirectSpectral), z = aberrationEnabled, w = pad
 };
 
 const float PI = 3.14159265358979323846;
@@ -109,6 +110,42 @@ vec3 diagnosticHeatmap(float t) {
     if (t < 0.33) return mix(c0, c1, t / 0.33);
     if (t < 0.66) return mix(c1, c2, (t - 0.33) / 0.33);
     return mix(c2, c3, (t - 0.66) / 0.34);
+}
+
+// Diverging diagnostic colormap for redshift factor g (red < 1, off-white == 1, blue > 1)
+vec3 diagnosticRedshiftColor(float g) {
+    if (g <= 0.0) return vec3(0.0);
+    const vec3 deepRed = vec3(0.85, 0.08, 0.05);
+    const vec3 orange  = vec3(0.95, 0.50, 0.12);
+    const vec3 neutral = vec3(0.92, 0.92, 0.92);
+    const vec3 cyan    = vec3(0.20, 0.80, 0.98);
+    const vec3 blue    = vec3(0.12, 0.35, 1.00);
+    if (g < 1.0) {
+        float t = clamp((g - 0.3) / 0.7, 0.0, 1.0);
+        return (t < 0.5) ? mix(deepRed, orange, t * 2.0) : mix(orange, neutral, (t - 0.5) * 2.0);
+    } else {
+        float t = clamp((g - 1.0) / 0.8, 0.0, 1.0);
+        return (t < 0.5) ? mix(neutral, cyan, t * 2.0) : mix(cyan, blue, (t - 0.5) * 2.0);
+    }
+}
+
+void applyObserverAberration(vec3 nObs, vec3 beta, out vec3 outNZamo, out float outGCam) {
+    float beta2 = dot(beta, beta);
+    if (beta2 < 1e-10) {
+        outNZamo = nObs;
+        outGCam = 1.0;
+        return;
+    }
+    float bMag = min(sqrt(beta2), 0.9999);
+    beta2 = bMag * bMag;
+    vec3 bHat = beta / sqrt(dot(beta, beta));
+    float gamma = inversesqrt(1.0 - beta2);
+    float cObs = dot(bHat, nObs);
+    vec3 nPerp = nObs - bHat * cObs;
+    float denom = max(1e-5, 1.0 - bMag * cObs);
+
+    outNZamo = normalize(bHat * ((cObs - bMag) / denom) + nPerp / (gamma * denom));
+    outGCam = 1.0 / (gamma * denom);
 }
 
 vec3 acesFilmic(vec3 x) {

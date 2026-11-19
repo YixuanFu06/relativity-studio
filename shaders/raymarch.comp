@@ -7,6 +7,7 @@ layout(rgba32f, binding = 0) uniform image2D uAccumTex;
 layout(rgba32f, binding = 1) uniform writeonly image2D uHdrOutTex;
 layout(binding = 2) uniform sampler2D uSkyboxTex;
 layout(binding = 3) uniform sampler2D uSkyboxBTex;
+layout(binding = 4) uniform sampler2D uBlackbodyLutTex;
 
 layout(std430, binding = 2) buffer StatsBuffer {
     uint totalSteps;
@@ -47,44 +48,53 @@ void main() {
 
     vec3 rayDir = normalize(forward + right * (ndc.x * aspect * tanHalfFov) + up * (ndc.y * tanHalfFov));
 
+    // Apply observer relativistic aberration & Doppler shift if enabled
+    vec3 zamoDir = rayDir;
+    float gCam = 1.0;
+    if (uRelativityFlags.z != 0) {
+        applyObserverAberration(rayDir, uCamBetaPad.xyz, zamoDir, gCam);
+    }
+
     int metric = uMetricConfig.x;
     TraceResult tr;
     tr.outcome = 0;
-    tr.finalDir = rayDir;
+    tr.finalDir = zamoDir;
     tr.accumDisk = vec3(0.0);
     tr.transmittance = 1.0;
+    tr.primaryG = gCam;
     tr.steps = 1u;
 
     bool hitCalibSphere = false;
     vec3 calibRadiance = vec3(0.0);
 
     if (metric == 0) {
-        // Flat Minkowski mode (optionally with M1 calibration sphere)
         if (uPostParams.w > 0.5) {
             const float sphereRadius = 2.0;
-            float b = dot(camPos, rayDir);
+            float b = dot(camPos, zamoDir);
             float c = dot(camPos, camPos) - sphereRadius * sphereRadius;
             float disc = b * b - c;
             if (disc > 0.0) {
                 float tHit = -b - sqrt(disc);
                 if (tHit > 0.0) {
                     hitCalibSphere = true;
-                    vec3 hitPos = camPos + rayDir * tHit;
+                    vec3 hitPos = camPos + zamoDir * tHit;
                     vec3 nrm = normalize(hitPos);
                     vec2 sUv = equirectangularUv(nrm);
                     float checker = mod(floor(sUv.x * 24.0) + floor(sUv.y * 12.0), 2.0);
                     vec3 baseAlbedo = mix(vec3(0.08, 0.12, 0.20), vec3(0.35, 0.55, 0.85), checker);
                     vec3 lightDir = normalize(vec3(0.6, 0.7, 0.4));
                     float diff = max(dot(nrm, lightDir), 0.0);
-                    float fresnel = pow(1.0 - max(dot(nrm, -rayDir), 0.0), 3.0);
+                    float fresnel = pow(1.0 - max(dot(nrm, -zamoDir), 0.0), 3.0);
                     calibRadiance = baseAlbedo * (0.18 + 1.2 * diff) + vec3(0.95, 0.55, 0.20) * fresnel * 0.75;
                 }
             }
         }
     } else if (metric == 1) {
-        tr = traceSchwarzschild(camPos, rayDir);
+        tr = traceSchwarzschild(camPos, zamoDir, gCam);
+    } else if (metric == 2) {
+        tr = traceWormhole(camPos, zamoDir, gCam);
     } else {
-        tr = traceWormhole(camPos, rayDir);
+        tr = traceKerr(camPos, zamoDir, gCam);
     }
 
     vec3 radiance = vec3(0.0);
@@ -93,17 +103,18 @@ void main() {
         if (metric == 0 && hitCalibSphere) {
             radiance = calibRadiance;
         } else if (tr.outcome == 1) {
-            radiance = tr.accumDisk; // Black horizon (or accumulated foreground disk emission)
+            radiance = tr.accumDisk;
         } else {
-            vec3 bg = sampleUniverseSkybox(tr.finalDir, tr.outcome == 2);
+            vec3 bg = sampleUniverseSkybox(tr.finalDir, tr.outcome == 2, gCam);
             radiance = tr.accumDisk + tr.transmittance * bg;
         }
     } else if (debugView == 1) {
         radiance = tr.finalDir * 0.5 + 0.5;
-    } else {
-        // Step-count diagnostic heatmap (calibrated on 0..160 steps with perceptual curve)
+    } else if (debugView == 2) {
         float normSteps = float(tr.steps) / 160.0;
         radiance = diagnosticHeatmap(pow(clamp(normSteps, 0.0, 1.0), 0.60));
+    } else {
+        radiance = diagnosticRedshiftColor(tr.primaryG);
     }
 
     vec4 sampleVal = vec4(radiance, 1.0);
