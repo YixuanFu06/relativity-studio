@@ -27,13 +27,16 @@ struct alignas(16) RenderSettingsUBO {
 static_assert(sizeof(RenderSettingsUBO) == 48 && sizeof(RenderSettingsUBO) % 16 == 0);
 
 struct alignas(16) PhysicsUBO {
-    glm::ivec4 metricConfig{1, 1, 256, 1};       // x=metric(0=Flat,1=Schwarzschild,2=Wormhole,3=Kerr), y=integrator(0=RK4,1=CashKarp), z=maxSteps, w=diskEnabled
+    glm::ivec4 metricConfig{1, 1, 256, 1};           // x=metric(0=Flat,1=Schwarzschild,2=Wormhole,3=Kerr), y=integrator(0=RK4,1=CashKarp), z=maxSteps, w=diskEnabled
     glm::vec4 metricParams{1.0f, 2.2f, 60.0f, 0.0f}; // x=M, y=wormhole b0, z=escapeRadius, w=spinA
     glm::vec4 solverParams{0.12f, 1e-3f, 5e-4f, 2.5f}; // x=fixedStep, y=adaptiveTol, z=minStep, w=maxStep
     glm::vec4 diskParams{6.0f, 18.0f, 6500.0f, 2.2f}; // x=innerR, y=outerR, z=baseTemp, w=brightness
-    glm::ivec4 relativityFlags{1, 1, 1, 0};      // x=beamingEnabled, y=spectralMode(0=Naive,1=LUT,2=Direct), z=aberrationEnabled, w=pad
+    glm::ivec4 relativityFlags{1, 1, 1, 0};          // x=beamingEnabled, y=spectralMode(0=Naive,1=LUT,2=Direct), z=aberrationEnabled, w=diskMode(0=Planar,1=Volumetric)
+    glm::vec4 volumeParams{0.8f, 1.6f, 0.75f, 0.28f}; // x=diskHalfHeight, y=volOpticalDepth, z=volTurbulence, w=volStepSize
+    glm::ivec4 accelFlags{1, 1, 1, 0};               // x=earlyTermEnabled, y=leapfrogEnabled, z=occupancyGridEnabled, w=pad
+    glm::vec4 accelParams{22.0f, 16.5f, 2.8f, 0.35f}; // x=leapfrogRadius, y=occBoxR, z=occBoxH, w=occMinCellSize
 };
-static_assert(sizeof(PhysicsUBO) == 80 && sizeof(PhysicsUBO) % 16 == 0);
+static_assert(sizeof(PhysicsUBO) == 128 && sizeof(PhysicsUBO) % 16 == 0);
 
 struct alignas(16) RayStatsGPU {
     std::uint32_t totalSteps = 0;
@@ -133,6 +136,33 @@ private:
     int width_ = 0;
     int height_ = 0;
     std::string loadedPath_;
+};
+
+class Texture3D {
+public:
+    Texture3D() = default;
+    ~Texture3D() { destroy(); }
+
+    Texture3D(const Texture3D&) = delete;
+    Texture3D& operator=(const Texture3D&) = delete;
+
+    void createR16f(int w, int h, int d, const float* data,
+                    GLenum filter = GL_LINEAR, GLenum wrap = GL_CLAMP_TO_EDGE);
+    void createR8(int w, int h, int d, const std::uint8_t* data,
+                  GLenum filter = GL_NEAREST, GLenum wrap = GL_CLAMP_TO_EDGE);
+    void updateR8(const std::uint8_t* data) const;
+    void destroy();
+
+    GLuint handle() const { return handle_; }
+    int width() const { return width_; }
+    int height() const { return height_; }
+    int depth() const { return depth_; }
+
+private:
+    GLuint handle_ = 0;
+    int width_ = 0;
+    int height_ = 0;
+    int depth_ = 0;
 };
 
 class StatsBuffer {

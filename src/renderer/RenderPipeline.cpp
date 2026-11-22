@@ -1,5 +1,6 @@
 #include "renderer/RenderPipeline.hpp"
 #include "physics/SpectrumLUT.hpp"
+#include "physics/VolumeGenerator.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -43,6 +44,10 @@ bool configRequiresAccumReset(const RenderConfig& a, const RenderConfig& b) {
            a.beamingEnabled != b.beamingEnabled ||
            a.spectralMode != b.spectralMode ||
            a.aberrationEnabled != b.aberrationEnabled ||
+           a.diskMode != b.diskMode ||
+           a.earlyTermEnabled != b.earlyTermEnabled ||
+           a.leapfrogEnabled != b.leapfrogEnabled ||
+           a.occupancyGridEnabled != b.occupancyGridEnabled ||
            std::abs(a.gridOpacity - b.gridOpacity) > 1e-5f ||
            std::abs(a.starIntensity - b.starIntensity) > 1e-5f ||
            std::abs(a.renderScale - b.renderScale) > 1e-5f ||
@@ -57,7 +62,12 @@ bool configRequiresAccumReset(const RenderConfig& a, const RenderConfig& b) {
            std::abs(a.diskInnerR - b.diskInnerR) > 1e-5f ||
            std::abs(a.diskOuterR - b.diskOuterR) > 1e-5f ||
            std::abs(a.diskBaseTemp - b.diskBaseTemp) > 1e-2f ||
-           std::abs(a.diskBrightness - b.diskBrightness) > 1e-5f;
+           std::abs(a.diskBrightness - b.diskBrightness) > 1e-5f ||
+           std::abs(a.diskHalfHeight - b.diskHalfHeight) > 1e-5f ||
+           std::abs(a.volOpticalDepth - b.volOpticalDepth) > 1e-5f ||
+           std::abs(a.volTurbulence - b.volTurbulence) > 1e-5f ||
+           std::abs(a.volStepSize - b.volStepSize) > 1e-5f ||
+           std::abs(a.leapfrogRadius - b.leapfrogRadius) > 1e-4f;
 }
 
 } // namespace
@@ -108,9 +118,45 @@ bool RenderPipeline::init() {
     auto lutPixels = physics::buildBlackbodyLutRgba32f(512, 800.0f, 40000.0f);
     blackbodyLutTex_.createFromRgba32fData(512, 1, lutPixels.data(), GL_LINEAR, GL_CLAMP_TO_EDGE);
 
+    volumeDensityCpu_ = physics::generateTurbulentDiskVolume();
+    volumeDensityTex_.createR16f(physics::kVolW, physics::kVolH, physics::kVolD,
+                                 volumeDensityCpu_.data(), GL_LINEAR, GL_CLAMP_TO_EDGE);
+    rebuildOccupancyGridIfNeeded();
+
     applyPreset(RuntimePreset::DevIGPU);
     prevConfig_ = config_;
     return true;
+}
+
+void RenderPipeline::rebuildOccupancyGridIfNeeded() {
+    bool changed = (occupancyGridTex_.handle() == 0) ||
+                   std::abs(cachedOccInnerR_ - config_.diskInnerR) > 1e-4f ||
+                   std::abs(cachedOccOuterR_ - config_.diskOuterR) > 1e-4f ||
+                   std::abs(cachedOccHalfH_ - config_.diskHalfHeight) > 1e-4f ||
+                   std::abs(cachedOccTurb_ - config_.volTurbulence) > 1e-4f;
+    if (!changed) return;
+
+    auto occ = physics::buildDiskOccupancyGrid(volumeDensityCpu_,
+                                               config_.diskInnerR,
+                                               config_.diskOuterR,
+                                               config_.diskHalfHeight,
+                                               config_.volTurbulence);
+    occBoxR_ = occ.occBoxR;
+    occBoxH_ = occ.occBoxH;
+    occMinCellSize_ = occ.minCellSize;
+    telemetry_.occupancyFraction = occ.occupiedFraction;
+
+    if (occupancyGridTex_.handle() == 0) {
+        occupancyGridTex_.createR8(physics::kOccW, physics::kOccH, physics::kOccD,
+                                   occ.distField.data(), GL_NEAREST, GL_CLAMP_TO_EDGE);
+    } else {
+        occupancyGridTex_.updateR8(occ.distField.data());
+    }
+
+    cachedOccInnerR_ = config_.diskInnerR;
+    cachedOccOuterR_ = config_.diskOuterR;
+    cachedOccHalfH_ = config_.diskHalfHeight;
+    cachedOccTurb_ = config_.volTurbulence;
 }
 
 void RenderPipeline::applyPreset(RuntimePreset preset) {
@@ -123,6 +169,7 @@ void RenderPipeline::applyPreset(RuntimePreset preset) {
             config_.adaptiveTol = 3e-4f;
             config_.fixedStepSize = 0.14f;
             config_.spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
+            config_.volStepSize = 0.32f;
             break;
         case RuntimePreset::Realtime1080p:
             config_.renderScale = 1.0f;
@@ -131,6 +178,7 @@ void RenderPipeline::applyPreset(RuntimePreset preset) {
             config_.adaptiveTol = 1e-4f;
             config_.fixedStepSize = 0.12f;
             config_.spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
+            config_.volStepSize = 0.26f;
             break;
         case RuntimePreset::OfflineHQ:
             config_.renderScale = 1.0f;
@@ -139,11 +187,15 @@ void RenderPipeline::applyPreset(RuntimePreset preset) {
             config_.adaptiveTol = 1e-6f;
             config_.fixedStepSize = 0.05f;
             config_.spectralMode = static_cast<int>(SpectralMode::DirectSpectral);
+            config_.volStepSize = 0.10f;
             if (config_.targetOfflineSpp < 16) {
                 config_.targetOfflineSpp = 64;
             }
             break;
     }
+    config_.earlyTermEnabled = true;
+    config_.leapfrogEnabled = true;
+    config_.occupancyGridEnabled = true;
     resetAccumulation();
 }
 
@@ -210,6 +262,8 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
                                    config_.showCalibrationSphere ? 1.0f : 0.0f);
     settingsUbo_.update(setData);
 
+    rebuildOccupancyGridIfNeeded();
+
     PhysicsUBO physData{};
     physData.metricConfig = glm::ivec4(config_.metricType,
                                        config_.integratorType,
@@ -230,7 +284,19 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
     physData.relativityFlags = glm::ivec4(config_.beamingEnabled ? 1 : 0,
                                           config_.spectralMode,
                                           config_.aberrationEnabled ? 1 : 0,
-                                          0);
+                                          config_.diskMode);
+    physData.volumeParams = glm::vec4(config_.diskHalfHeight,
+                                      config_.volOpticalDepth,
+                                      config_.volTurbulence,
+                                      config_.volStepSize);
+    physData.accelFlags = glm::ivec4(config_.earlyTermEnabled ? 1 : 0,
+                                     config_.leapfrogEnabled ? 1 : 0,
+                                     config_.occupancyGridEnabled ? 1 : 0,
+                                     0);
+    physData.accelParams = glm::vec4(config_.leapfrogRadius,
+                                     occBoxR_,
+                                     occBoxH_,
+                                     occMinCellSize_);
     physicsUbo_.update(physData);
 
     if (frameIndex_ > 0) {
@@ -254,6 +320,8 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
     glBindTextureUnit(2, skyboxTex_.handle());
     glBindTextureUnit(3, skyboxBTex_.handle());
     glBindTextureUnit(4, blackbodyLutTex_.handle());
+    glBindTextureUnit(5, volumeDensityTex_.handle());
+    glBindTextureUnit(6, occupancyGridTex_.handle());
 
     GLuint groupsX = static_cast<GLuint>((rw + 15) / 16);
     GLuint groupsY = static_cast<GLuint>((rh + 15) / 16);

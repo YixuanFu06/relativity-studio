@@ -4,6 +4,7 @@
 #include "renderer/RenderPipeline.hpp"
 #include "verification/VerifyM2.hpp"
 #include "verification/VerifyM3.hpp"
+#include "verification/VerifyM4.hpp"
 
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
@@ -273,11 +274,13 @@ int main(int argc, char** argv) {
     bool verifyM1 = false;
     bool verifyM2 = false;
     bool verifyM3 = false;
+    bool verifyM4 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
         if (std::strcmp(argv[i], "--verify-m1") == 0) verifyM1 = true;
         if (std::strcmp(argv[i], "--verify-m2") == 0) verifyM2 = true;
         if (std::strcmp(argv[i], "--verify-m3") == 0) verifyM3 = true;
+        if (std::strcmp(argv[i], "--verify-m4") == 0) verifyM4 = true;
     }
 
     if (!glfwInit()) {
@@ -307,7 +310,7 @@ int main(int argc, char** argv) {
         initWinH = std::min(static_cast<int>(720.0f * dpiScale), static_cast<int>(wh * 0.88f));
     }
 
-    GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio — Milestone 3", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio — Milestone 4", nullptr, nullptr);
     if (!window) {
         std::cerr << "Failed to create OpenGL 4.6 window/context.\n";
         glfwTerminate();
@@ -369,12 +372,14 @@ int main(int argc, char** argv) {
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 460 core");
 
-    if (verifyM1 || verifyM2 || verifyM3) {
-        bool ok = verifyM3
-            ? rs::runMilestone3Verification(window, pipeline, camera)
-            : (verifyM2
-                ? rs::runMilestone2Verification(window, pipeline, camera)
-                : runMilestone1Verification(window, pipeline, camera));
+    if (verifyM1 || verifyM2 || verifyM3 || verifyM4) {
+        bool ok = verifyM4
+            ? rs::runMilestone4Verification(window, pipeline, camera)
+            : (verifyM3
+                ? rs::runMilestone3Verification(window, pipeline, camera)
+                : (verifyM2
+                    ? rs::runMilestone2Verification(window, pipeline, camera)
+                    : runMilestone1Verification(window, pipeline, camera)));
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
@@ -480,7 +485,7 @@ int main(int argc, char** argv) {
 
             ImGui::SetNextWindowPos(ImVec2(14.0f * dpiScale, 14.0f * dpiScale), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(430.0f * dpiScale, 680.0f * dpiScale), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("Relativity Studio (M3 Kerr, Spectral & Kinematics)")) {
+            if (ImGui::Begin("Relativity Studio (M4 Volumetric & Accel)")) {
                 ImGui::TextWrapped("GPU: %s", glRenderer ? glRenderer : "Unknown");
                 if (ImGui::SliderFloat("UI Scale", &uiFontScale, 0.75f, 2.0f, "%.2fx")) {
                     io.FontGlobalScale = uiFontScale;
@@ -590,10 +595,18 @@ int main(int argc, char** argv) {
                     }
                     ImGui::Checkbox("Equatorial Accretion Disk", &cfg.diskEnabled);
                     if (cfg.diskEnabled) {
+                        ImGui::Combo("Disk Mode", &cfg.diskMode,
+                                     "Analytic Planar Thin Disk\03D Volumetric Disk\0");
                         ImGui::SliderFloat("Disk Inner R", &cfg.diskInnerR, 1.2f, 12.0f, "%.2f");
                         ImGui::SliderFloat("Disk Outer R", &cfg.diskOuterR, 8.0f, 30.0f, "%.2f");
                         ImGui::SliderFloat("Disk Base Temp (K)", &cfg.diskBaseTemp, 2000.0f, 15000.0f, "%.0f");
                         ImGui::SliderFloat("Disk Brightness", &cfg.diskBrightness, 0.2f, 6.0f, "%.2f");
+                        if (cfg.diskMode == static_cast<int>(rs::DiskMode::Volumetric3D)) {
+                            ImGui::SliderFloat("Disk Half-Height H", &cfg.diskHalfHeight, 0.04f, 2.0f, "%.2f");
+                            ImGui::SliderFloat("Optical Depth (tau)", &cfg.volOpticalDepth, 0.1f, 10.0f, "%.2f");
+                            ImGui::SliderFloat("Turbulence", &cfg.volTurbulence, 0.0f, 1.0f, "%.2f");
+                            ImGui::SliderFloat("Vol Step Size", &cfg.volStepSize, 0.05f, 0.50f, "%.2f");
+                        }
                         ImGui::Checkbox("Relativistic g^4 Beaming", &cfg.beamingEnabled);
                         ImGui::Combo("Spectral Pipeline", &cfg.spectralMode,
                                      "Naive RGB Approx\0Spectral CIE LUT (Real-time)\0Direct 380-780nm (Offline)\0");
@@ -610,6 +623,15 @@ int main(int argc, char** argv) {
                     ImGui::SliderFloat("Adaptive Tolerance", &cfg.adaptiveTol, 1e-6f, 1e-2f, "%.1e",
                                        ImGuiSliderFlags_Logarithmic);
                 }
+
+                ImGui::SeparatorText("Acceleration (M4)");
+                ImGui::Checkbox("Early Ray Termination", &cfg.earlyTermEnabled);
+                ImGui::Checkbox("Weak-field Leapfrog", &cfg.leapfrogEnabled);
+                ImGui::Checkbox("3D Occupancy Grid Skipping", &cfg.occupancyGridEnabled);
+                if (cfg.leapfrogEnabled) {
+                    ImGui::SliderFloat("Leapfrog Radius", &cfg.leapfrogRadius, 18.0f, 50.0f, "%.1f");
+                }
+                ImGui::Text("Occupied Voxels: %.1f%%", tel.occupancyFraction * 100.0f);
 
                 ImGui::SeparatorText("Scene, Environment & Post-Processing");
                 ImGui::Combo("Skybox Source", &cfg.skyboxMode, "Procedural GLSL Skybox\0Equirectangular HDR Texture\0");

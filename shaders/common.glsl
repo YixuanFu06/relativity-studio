@@ -19,7 +19,10 @@ layout(std140, binding = 3) uniform PhysicsUBO {
     vec4  uMetricParams;     // x = bhMass (M), y = wormholeThroat (b0), z = escapeRadius, w = spinA
     vec4  uSolverParams;     // x = fixedStep, y = adaptiveTol, z = minStep, w = maxStep
     vec4  uDiskParams;       // x = innerR, y = outerR, z = baseTemp, w = brightness
-    ivec4 uRelativityFlags;  // x = beamingEnabled, y = spectralMode (0=NaiveRGB, 1=SpectralLUT, 2=DirectSpectral), z = aberrationEnabled, w = pad
+    ivec4 uRelativityFlags;  // x = beamingEnabled, y = spectralMode (0=NaiveRGB, 1=SpectralLUT, 2=DirectSpectral), z = aberrationEnabled, w = diskMode (0=Planar, 1=Volumetric)
+    vec4  uVolumeParams;     // x = diskHalfHeight (H), y = volOpticalDepth (tau), z = volTurbulence, w = volStepSize
+    ivec4 uAccelFlags;       // x = earlyTermEnabled, y = leapfrogEnabled, z = occupancyGridEnabled, w = pad
+    vec4  uAccelParams;      // x = leapfrogRadius, y = occBoxR, z = occBoxH, w = occMinCellSize
 };
 
 const float PI = 3.14159265358979323846;

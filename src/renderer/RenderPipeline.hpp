@@ -29,6 +29,11 @@ enum class SpectralMode : int {
     DirectSpectral = 2
 };
 
+enum class DiskMode : int {
+    PlanarThin = 0,
+    Volumetric3D = 1
+};
+
 enum class IntegratorType : int {
     RK4Fixed = 0,
     CashKarpAdaptive = 1
@@ -73,6 +78,17 @@ struct RenderConfig {
     bool beamingEnabled = true;
     int spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
     bool aberrationEnabled = true;
+
+    // Heterogeneous 3D Volumetric Disk & Acceleration Structures (Milestone 4)
+    int diskMode = static_cast<int>(DiskMode::PlanarThin);
+    float diskHalfHeight = 0.8f;
+    float volOpticalDepth = 1.6f;
+    float volTurbulence = 0.75f;
+    float volStepSize = 0.28f;
+    bool earlyTermEnabled = true;
+    bool leapfrogEnabled = true;
+    bool occupancyGridEnabled = true;
+    float leapfrogRadius = 22.0f;
 };
 
 struct RenderTelemetry {
@@ -83,6 +99,7 @@ struct RenderTelemetry {
     double avgStepsPerRay = 0.0;
     std::uint32_t maxStepsPerRay = 0;
     double trappedFraction = 0.0;
+    float occupancyFraction = 0.0f;
 };
 
 class RenderPipeline {
@@ -118,6 +135,7 @@ private:
     void ensureRenderTargetSize(int width, int height);
     void dispatchComputePass(const Camera& camera);
     void renderMultiSampleBatch(Camera& camera, int targetSpp);
+    void rebuildOccupancyGridIfNeeded();
 
     std::filesystem::path assetDir_;
     ShaderManager shaders_;
@@ -135,6 +153,16 @@ private:
     Texture2D skyboxTex_;
     Texture2D skyboxBTex_;
     Texture2D blackbodyLutTex_;
+    Texture3D volumeDensityTex_;
+    Texture3D occupancyGridTex_;
+    std::vector<float> volumeDensityCpu_;
+    float occBoxR_ = 16.5f;
+    float occBoxH_ = 2.8f;
+    float occMinCellSize_ = 0.35f;
+    float cachedOccInnerR_ = -1.0f;
+    float cachedOccOuterR_ = -1.0f;
+    float cachedOccHalfH_ = -1.0f;
+    float cachedOccTurb_ = -1.0f;
 
     GLuint emptyVao_ = 0;
     int frameIndex_ = 0;

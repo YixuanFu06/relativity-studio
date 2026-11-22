@@ -121,3 +121,117 @@ vec4 shadePlanarDisk(vec3 hitPos, float rDisk, float innerR, float outerR, float
     vec3 emission = color * (brightness * radialFalloff * ringMod * alpha * g4);
     return vec4(emission, alpha);
 }
+
+float queryOccupancySafeDist(vec3 pos) {
+    vec3 boxExt = vec3(uAccelParams.y, uAccelParams.z, uAccelParams.y);
+    vec3 dOut = max(abs(pos) - boxExt, vec3(0.0));
+    if (dOut.x > 0.0 || dOut.y > 0.0 || dOut.z > 0.0) {
+        return length(dOut);
+    }
+    vec3 gridUv = (pos / boxExt) * 0.5 + 0.5;
+    float dCells = texture(uOccupancyGridTex, gridUv).r * 255.0;
+    if (dCells < 0.5) {
+        return 0.0;
+    }
+    return max(0.0, (dCells - 1.0) * uAccelParams.w);
+}
+
+bool isPointOccupied(vec3 pos) {
+    vec3 boxExt = vec3(uAccelParams.y, uAccelParams.z, uAccelParams.y);
+    if (abs(pos.x) > boxExt.x || abs(pos.y) > boxExt.y || abs(pos.z) > boxExt.z) {
+        return false;
+    }
+    vec3 gridUv = (pos / boxExt) * 0.5 + 0.5;
+    return (texture(uOccupancyGridTex, gridUv).r * 255.0) < 0.5;
+}
+
+float volumetricStepSize() {
+    return clamp(min(uVolumeParams.w, max(0.35 * uVolumeParams.x, 0.03)), 0.03, 0.50);
+}
+
+void integrateVolumetricSegment(vec3 p0,
+                                vec3 p1,
+                                float M,
+                                float a,
+                                float E_phys,
+                                float Lz_phys,
+                                float gCam,
+                                inout vec3 accumDisk,
+                                inout float transmittance,
+                                inout float gWeightSum,
+                                inout float gWeightedAccum) {
+    float segLen = length(p1 - p0);
+    if (segLen <= 1e-6 || transmittance <= 0.005) return;
+
+    float H = max(uVolumeParams.x, 0.02);
+    float maxVert = 3.1 * H;
+    if (min(p0.y, p1.y) > maxVert || max(p0.y, p1.y) < -maxVert) return;
+
+    float volStep = volumetricStepSize();
+    int nSub = clamp(int(ceil(segLen / volStep)), 1, 8);
+    float subDs = segLen / float(nSub);
+
+    float innerR = uDiskParams.x;
+    float outerR = uDiskParams.y;
+    float baseTemp = uDiskParams.z;
+    float brightness = uDiskParams.w;
+    bool beamingOn = (uRelativityFlags.x != 0);
+    int spectralMode = uRelativityFlags.y;
+    vec3 volBoxExt = vec3(uAccelParams.y, uAccelParams.z, uAccelParams.y);
+
+    for (int s = 0; s < nSub; ++s) {
+        if (transmittance <= 0.005) break;
+        float t = (float(s) + 0.5) / float(nSub);
+        vec3 p = mix(p0, p1, t);
+
+        float absY = abs(p.y);
+        if (absY > maxVert) continue;
+
+        float rCyl = length(p.xz);
+        if (rCyl < innerR || rCyl > outerR) continue;
+
+        float innerEdge = smoothstep(innerR, innerR + 0.45, rCyl);
+        float outerEdge = 1.0 - smoothstep(outerR - 3.0, outerR, rCyl);
+        float rNorm = max(rCyl / max(innerR, 1e-4), 1.0001);
+        float radialDensity = innerEdge * outerEdge * pow(rNorm, -1.15);
+        if (radialDensity <= 1e-5) continue;
+
+        float yNorm = absY / H;
+        float vertCutoff = 1.0 - smoothstep(2.6, 3.1, yNorm);
+        float vertProfile = (0.39894228 / H) * exp(-0.5 * yNorm * yNorm) * vertCutoff;
+
+        vec3 volUv = clamp((p / volBoxExt) * 0.5 + 0.5, vec3(0.0), vec3(1.0));
+        float turbSample = texture(uVolumeDensityTex, volUv).r;
+        float turbMod = mix(1.0, 0.15 + 1.45 * turbSample, uVolumeParams.z);
+
+        float rho = radialDensity * vertProfile * turbMod;
+        if (rho <= 1e-5) continue;
+
+        float gDisk = computeKeplerianRedshift(max(rCyl, innerR * 0.5), M, a, E_phys, Lz_phys, gCam);
+        float gEff = beamingOn ? clamp(gDisk, 0.15, 3.0) : 1.0;
+        float g4 = gEff * gEff * gEff * gEff;
+
+        float tempProfile = pow(rNorm, -0.75) * pow(max(1.0 - sqrt(1.0 / rNorm), 0.0), 0.25);
+        float localTemp = baseTemp * clamp(tempProfile * 2.1, 0.15, 1.5);
+
+        vec3 color;
+        if (spectralMode == 0) {
+            color = approxBlackbodyTint(localTemp);
+        } else if (spectralMode == 1) {
+            color = sampleBlackbodyLut(localTemp * gEff);
+        } else {
+            color = integrateBlackbodyDirect(localTemp * gEff);
+        }
+
+        float dTau = uVolumeParams.y * rho * (subDs / max(gEff, 0.2));
+        float stepTrans = exp(-dTau);
+        float stepAlpha = 1.0 - stepTrans;
+        vec3 sourceObs = color * (brightness * pow(rNorm, -1.45) * g4);
+
+        accumDisk += transmittance * stepAlpha * sourceObs;
+        float wG = transmittance * stepAlpha;
+        gWeightSum += wG;
+        gWeightedAccum += wG * gDisk;
+        transmittance *= stepTrans;
+    }
+}

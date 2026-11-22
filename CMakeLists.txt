@@ -83,9 +83,11 @@ add_executable(relativity_studio
     src/core/ShaderManager.cpp
     src/core/GpuResources.cpp
     src/physics/SpectrumLUT.cpp
+    src/physics/VolumeGenerator.cpp
     src/renderer/RenderPipeline.cpp
     src/verification/VerifyM2.cpp
     src/verification/VerifyM3.cpp
+    src/verification/VerifyM4.cpp
 )
 
 target_include_directories(relativity_studio PRIVATE

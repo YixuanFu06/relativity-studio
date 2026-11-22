@@ -276,6 +276,61 @@ void Texture2D::destroy() {
     height_ = 0;
 }
 
+void Texture3D::createR16f(int w, int h, int d, const float* data, GLenum filter, GLenum wrap) {
+    destroy();
+    width_ = std::max(1, w);
+    height_ = std::max(1, h);
+    depth_ = std::max(1, d);
+
+    glCreateTextures(GL_TEXTURE_3D, 1, &handle_);
+    glTextureStorage3D(handle_, 1, GL_R16F, width_, height_, depth_);
+    if (data) {
+        glTextureSubImage3D(handle_, 0, 0, 0, 0, width_, height_, depth_, GL_RED, GL_FLOAT, data);
+    }
+    glTextureParameteri(handle_, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_S, static_cast<GLint>(wrap));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_T, static_cast<GLint>(wrap));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_R, static_cast<GLint>(wrap));
+}
+
+void Texture3D::createR8(int w, int h, int d, const std::uint8_t* data, GLenum filter, GLenum wrap) {
+    destroy();
+    width_ = std::max(1, w);
+    height_ = std::max(1, h);
+    depth_ = std::max(1, d);
+
+    glCreateTextures(GL_TEXTURE_3D, 1, &handle_);
+    glTextureStorage3D(handle_, 1, GL_R8, width_, height_, depth_);
+    if (data) {
+        updateR8(data);
+    }
+    glTextureParameteri(handle_, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_S, static_cast<GLint>(wrap));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_T, static_cast<GLint>(wrap));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_R, static_cast<GLint>(wrap));
+}
+
+void Texture3D::updateR8(const std::uint8_t* data) const {
+    if (handle_ == 0 || !data) return;
+    GLint prevAlign = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlign);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTextureSubImage3D(handle_, 0, 0, 0, 0, width_, height_, depth_, GL_RED, GL_UNSIGNED_BYTE, data);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlign);
+}
+
+void Texture3D::destroy() {
+    if (handle_ != 0) {
+        glDeleteTextures(1, &handle_);
+        handle_ = 0;
+    }
+    width_ = 0;
+    height_ = 0;
+    depth_ = 0;
+}
+
 void StatsBuffer::create(GLuint bindingPoint) {
     destroy();
     binding_ = bindingPoint;
