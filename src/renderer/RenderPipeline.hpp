@@ -4,6 +4,7 @@
 #include "core/GpuResources.hpp"
 #include "core/ShaderManager.hpp"
 
+#include <array>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -89,10 +90,18 @@ struct RenderConfig {
     bool leapfrogEnabled = true;
     bool occupancyGridEnabled = true;
     float leapfrogRadius = 22.0f;
+
+    // Physically Motivated Post-Processing (Milestone 5)
+    bool bloomEnabled = true;
+    float bloomStrength = 0.22f;
+    float bloomThreshold = 1.0f;
+    float bloomKnee = 0.5f;
+    float bloomRadius = 1.25f;
 };
 
 struct RenderTelemetry {
     double computeKernelMs = 0.0;
+    double bloomMs = 0.0;
     int renderWidth = 0;
     int renderHeight = 0;
     int accumulatedSamples = 0;
@@ -133,6 +142,8 @@ public:
 
 private:
     void ensureRenderTargetSize(int width, int height);
+    void ensureBloomMipSizes(int rw, int rh);
+    void runBloomPass();
     void dispatchComputePass(const Camera& camera);
     void renderMultiSampleBatch(Camera& camera, int targetSpp);
     void rebuildOccupancyGridIfNeeded();
@@ -147,9 +158,12 @@ private:
     UniformBuffer<PhysicsUBO> physicsUbo_;
     StatsBuffer statsBuffer_;
     GpuTimer kernelTimer_;
+    GpuTimer bloomTimer_;
 
     Texture2D accumTex_;
     Texture2D hdrOutTex_;
+    static constexpr int kBloomMips = 5;
+    std::array<Texture2D, kBloomMips> bloomMips_;
     Texture2D skyboxTex_;
     Texture2D skyboxBTex_;
     Texture2D blackbodyLutTex_;

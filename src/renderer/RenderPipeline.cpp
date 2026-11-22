@@ -91,8 +91,12 @@ bool RenderPipeline::init() {
     physicsUbo_.create(3);
     statsBuffer_.create(2);
     kernelTimer_.init();
+    bloomTimer_.init();
 
     if (!shaders_.loadComputeProgram("raymarch", "raymarch.comp")) {
+        return false;
+    }
+    if (!shaders_.loadComputeProgram("bloom", "bloom.comp")) {
         return false;
     }
     if (!shaders_.loadGraphicsProgram("present", "fullscreen.vert", "tonemap_present.frag")) {
@@ -233,8 +237,73 @@ void RenderPipeline::ensureRenderTargetSize(int width, int height) {
     if (rw != accumTex_.width() || rh != accumTex_.height()) {
         accumTex_.createRgba32f(rw, rh, GL_LINEAR, GL_CLAMP_TO_EDGE);
         hdrOutTex_.createRgba32f(rw, rh, GL_LINEAR, GL_CLAMP_TO_EDGE);
+        ensureBloomMipSizes(rw, rh);
         accumCount_ = 0;
     }
+}
+
+void RenderPipeline::ensureBloomMipSizes(int rw, int rh) {
+    for (int m = 0; m < kBloomMips; ++m) {
+        int mw = std::max(1, rw >> (m + 1));
+        int mh = std::max(1, rh >> (m + 1));
+        bloomMips_[m].createRgba32f(mw, mh, GL_LINEAR, GL_CLAMP_TO_EDGE);
+    }
+}
+
+void RenderPipeline::runBloomPass() {
+    GLuint prog = shaders_.getProgram("bloom");
+    if (prog == 0 || hdrOutTex_.handle() == 0 || bloomMips_[0].handle() == 0) {
+        telemetry_.bloomMs = 0.0;
+        return;
+    }
+
+    GLint passLoc = glGetUniformLocation(prog, "uBloomPass");
+    GLint paramLoc = glGetUniformLocation(prog, "uBloomParams");
+    GLint sizeLoc = glGetUniformLocation(prog, "uDstSize");
+
+    bloomTimer_.begin();
+    glUseProgram(prog);
+
+    // Downsample chain (mip 0 uses Soft-Knee Prefilter + Karis weighting)
+    for (int m = 0; m < kBloomMips; ++m) {
+        GLuint srcTex = (m == 0) ? hdrOutTex_.handle() : bloomMips_[m - 1].handle();
+        int mw = bloomMips_[m].width();
+        int mh = bloomMips_[m].height();
+
+        glUniform1i(passLoc, (m == 0) ? 0 : 1);
+        glUniform4f(paramLoc, config_.bloomThreshold, config_.bloomKnee, config_.bloomRadius, 1.0f);
+        glUniform2i(sizeLoc, mw, mh);
+
+        glBindTextureUnit(0, srcTex);
+        glBindImageTexture(0, bloomMips_[m].handle(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+
+        GLuint gx = static_cast<GLuint>((mw + 15) / 16);
+        GLuint gy = static_cast<GLuint>((mh + 15) / 16);
+        glDispatchCompute(gx, gy, 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
+
+    // Progressive 3x3 tent upsample + additive blend back to mip 0
+    for (int m = kBloomMips - 2; m >= 0; --m) {
+        GLuint srcTex = bloomMips_[m + 1].handle();
+        int mw = bloomMips_[m].width();
+        int mh = bloomMips_[m].height();
+
+        glUniform1i(passLoc, 2);
+        glUniform4f(paramLoc, config_.bloomThreshold, config_.bloomKnee, config_.bloomRadius, 1.0f);
+        glUniform2i(sizeLoc, mw, mh);
+
+        glBindTextureUnit(0, srcTex);
+        glBindImageTexture(0, bloomMips_[m].handle(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F);
+
+        GLuint gx = static_cast<GLuint>((mw + 15) / 16);
+        GLuint gy = static_cast<GLuint>((mh + 15) / 16);
+        glDispatchCompute(gx, gy, 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
+
+    bloomTimer_.end();
+    telemetry_.bloomMs = bloomTimer_.lastElapsedMs();
 }
 
 void RenderPipeline::dispatchComputePass(const Camera& camera) {
@@ -260,6 +329,10 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
                                    config_.gridOpacity,
                                    config_.starIntensity,
                                    config_.showCalibrationSphere ? 1.0f : 0.0f);
+    setData.bloomParams = glm::vec4((config_.bloomEnabled && config_.debugView == 0) ? config_.bloomStrength : 0.0f,
+                                    config_.bloomThreshold,
+                                    config_.bloomKnee,
+                                    config_.bloomRadius);
     settingsUbo_.update(setData);
 
     rebuildOccupancyGridIfNeeded();
@@ -363,6 +436,12 @@ void RenderPipeline::renderFrame(Camera& camera, int windowWidth, int windowHeig
         dispatchComputePass(camera);
     }
 
+    if (config_.bloomEnabled && config_.debugView == 0) {
+        runBloomPass();
+    } else {
+        telemetry_.bloomMs = 0.0;
+    }
+
     glViewport(0, 0, windowWidth, windowHeight);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -379,10 +458,15 @@ void RenderPipeline::renderFrame(Camera& camera, int windowWidth, int windowHeig
                                        config_.gridOpacity,
                                        config_.starIntensity,
                                        config_.showCalibrationSphere ? 1.0f : 0.0f);
+        setData.bloomParams = glm::vec4((config_.bloomEnabled && config_.debugView == 0) ? config_.bloomStrength : 0.0f,
+                                        config_.bloomThreshold,
+                                        config_.bloomKnee,
+                                        config_.bloomRadius);
         settingsUbo_.update(setData);
 
         glUseProgram(presentProg);
         glBindTextureUnit(0, hdrOutTex_.handle());
+        glBindTextureUnit(1, bloomMips_[0].handle());
         glBindVertexArray(emptyVao_);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
@@ -450,12 +534,46 @@ bool RenderPipeline::exportFramePng(const std::filesystem::path& outputPath, Cam
     std::vector<float> rgba;
     if (!hdrOutTex_.readBackRgba32f(rgba)) return false;
 
+    std::vector<float> bloomRgba;
+    int bw = 0;
+    int bh = 0;
+    bool applyBloom = config_.bloomEnabled && config_.debugView == 0 && config_.bloomStrength > 0.0f;
+    if (applyBloom) {
+        runBloomPass();
+        glFinish();
+        bw = bloomMips_[0].width();
+        bh = bloomMips_[0].height();
+        if (!bloomMips_[0].readBackRgba32f(bloomRgba) || bw <= 0 || bh <= 0) {
+            applyBloom = false;
+        }
+    }
+
+    auto sampleBloomBilinear = [&](float u, float v) -> glm::vec3 {
+        float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(bw) - 0.5f;
+        float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(bh) - 0.5f;
+        int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, bw - 1);
+        int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, bh - 1);
+        int x1 = std::min(x0 + 1, bw - 1);
+        int y1 = std::min(y0 + 1, bh - 1);
+        float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+        float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+
+        auto fetch = [&](int bx, int by) -> glm::vec3 {
+            size_t bi = (static_cast<size_t>(by) * bw + bx) * 4;
+            return glm::vec3(bloomRgba[bi], bloomRgba[bi + 1], bloomRgba[bi + 2]);
+        };
+        glm::vec3 c0 = glm::mix(fetch(x0, y0), fetch(x1, y0), tx);
+        glm::vec3 c1 = glm::mix(fetch(x0, y1), fetch(x1, y1), tx);
+        return glm::mix(c0, c1, ty);
+    };
+
     int w = hdrOutTex_.width();
     int h = hdrOutTex_.height();
     std::vector<std::uint8_t> pngData(static_cast<size_t>(w) * h * 3);
 
     for (int y = 0; y < h; ++y) {
         int srcY = h - 1 - y;
+        float v = (static_cast<float>(srcY) + 0.5f) / static_cast<float>(h);
         for (int x = 0; x < w; ++x) {
             size_t srcIdx = (static_cast<size_t>(srcY) * w + x) * 4;
             size_t dstIdx = (static_cast<size_t>(y) * w + x) * 3;
@@ -465,6 +583,10 @@ bool RenderPipeline::exportFramePng(const std::filesystem::path& outputPath, Cam
             if (config_.debugView != 0) {
                 outCol = glm::clamp(hdr, 0.0f, 1.0f);
             } else {
+                if (applyBloom) {
+                    float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
+                    hdr += config_.bloomStrength * sampleBloomBilinear(u, v);
+                }
                 glm::vec3 exposed = hdr * config_.exposure;
                 glm::vec3 mapped = (config_.toneMapMode == 1)
                     ? acesFilmicCpu(exposed)

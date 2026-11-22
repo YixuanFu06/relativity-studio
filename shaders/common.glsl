@@ -12,6 +12,7 @@ layout(std140, binding = 1) uniform RenderSettingsUBO {
     ivec4 uResolutionAccum; // x = width, y = height, z = frameIndex, w = accumCount
     ivec4 uModeFlags;       // x = skyboxMode (0=proc, 1=HDR tex), y = debugView, z = toneMapMode, w = offlineMode
     vec4  uPostParams;      // x = exposure, y = gridOpacity, z = starIntensity, w = calibrationSphere (0/1)
+    vec4  uBloomParams;     // x = effectiveStrength, y = threshold, z = knee, w = filterRadius
 };
 
 layout(std140, binding = 3) uniform PhysicsUBO {

@@ -85,9 +85,12 @@ add_executable(relativity_studio
     src/physics/SpectrumLUT.cpp
     src/physics/VolumeGenerator.cpp
     src/renderer/RenderPipeline.cpp
+    src/renderer/SequenceExporter.cpp
+    src/verification/VerificationSuite.cpp
     src/verification/VerifyM2.cpp
     src/verification/VerifyM3.cpp
     src/verification/VerifyM4.cpp
+    src/verification/VerifyM5.cpp
 )
 
 target_include_directories(relativity_studio PRIVATE

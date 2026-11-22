@@ -23,8 +23,9 @@ struct alignas(16) RenderSettingsUBO {
     glm::ivec4 resolutionAccum{1280, 720, 0, 0}; // x=W, y=H, z=frameIdx, w=accumCount
     glm::ivec4 modeFlags{0, 0, 1, 0};            // x=skyboxMode, y=debugView, z=toneMap, w=offlineAccum
     glm::vec4 postParams{1.0f, 0.25f, 1.0f, 0.0f}; // x=exposure, y=gridOpacity, z=starIntensity, w=calibSphere
+    glm::vec4 bloomParams{0.0f, 1.0f, 0.5f, 1.25f}; // x=effectiveStrength, y=threshold, z=knee, w=filterRadius
 };
-static_assert(sizeof(RenderSettingsUBO) == 48 && sizeof(RenderSettingsUBO) % 16 == 0);
+static_assert(sizeof(RenderSettingsUBO) == 64 && sizeof(RenderSettingsUBO) % 16 == 0);
 
 struct alignas(16) PhysicsUBO {
     glm::ivec4 metricConfig{1, 1, 256, 1};           // x=metric(0=Flat,1=Schwarzschild,2=Wormhole,3=Kerr), y=integrator(0=RK4,1=CashKarp), z=maxSteps, w=diskEnabled

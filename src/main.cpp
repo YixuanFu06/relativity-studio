@@ -2,9 +2,12 @@
 #include "physics/SpectrumLUT.hpp"
 #include "physics/geodesic_reference.hpp"
 #include "renderer/RenderPipeline.hpp"
+#include "renderer/SequenceExporter.hpp"
+#include "verification/VerificationSuite.hpp"
 #include "verification/VerifyM2.hpp"
 #include "verification/VerifyM3.hpp"
 #include "verification/VerifyM4.hpp"
+#include "verification/VerifyM5.hpp"
 
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
@@ -111,9 +114,21 @@ bool runMilestone1Verification(GLFWwindow* window, rs::RenderPipeline& pipeline,
 
     // 1. Camera 6-DOF & Orbit Zoom Verification
     camera.reset();
-    pipeline.config().showCalibrationSphere = true;
-    pipeline.config().renderScale = 0.5f;
-    pipeline.config().offlineAccum = false;
+    camera.setBeta(glm::vec3(0.0f));
+    {
+        auto& cfg = pipeline.config();
+        cfg.metricType = static_cast<int>(rs::MetricType::Flat);
+        cfg.diskEnabled = false;
+        cfg.bloomEnabled = false;
+        cfg.debugView = 0;
+        cfg.toneMapMode = 1;
+        cfg.exposure = 1.0f;
+        cfg.starIntensity = 1.0f;
+        cfg.gridOpacity = 0.25f;
+        cfg.showCalibrationSphere = true;
+        cfg.renderScale = 0.5f;
+        cfg.offlineAccum = false;
+    }
     pipeline.renderFrame(camera, 1920, 1080);
     glFinish();
 
@@ -275,12 +290,16 @@ int main(int argc, char** argv) {
     bool verifyM2 = false;
     bool verifyM3 = false;
     bool verifyM4 = false;
+    bool verifyM5 = false;
+    bool verifyAll = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
         if (std::strcmp(argv[i], "--verify-m1") == 0) verifyM1 = true;
         if (std::strcmp(argv[i], "--verify-m2") == 0) verifyM2 = true;
         if (std::strcmp(argv[i], "--verify-m3") == 0) verifyM3 = true;
         if (std::strcmp(argv[i], "--verify-m4") == 0) verifyM4 = true;
+        if (std::strcmp(argv[i], "--verify-m5") == 0) verifyM5 = true;
+        if (std::strcmp(argv[i], "--verify") == 0) verifyAll = true;
     }
 
     if (!glfwInit()) {
@@ -310,7 +329,7 @@ int main(int argc, char** argv) {
         initWinH = std::min(static_cast<int>(720.0f * dpiScale), static_cast<int>(wh * 0.88f));
     }
 
-    GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio — Milestone 4", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio", nullptr, nullptr);
     if (!window) {
         std::cerr << "Failed to create OpenGL 4.6 window/context.\n";
         glfwTerminate();
@@ -372,14 +391,18 @@ int main(int argc, char** argv) {
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 460 core");
 
-    if (verifyM1 || verifyM2 || verifyM3 || verifyM4) {
-        bool ok = verifyM4
-            ? rs::runMilestone4Verification(window, pipeline, camera)
-            : (verifyM3
-                ? rs::runMilestone3Verification(window, pipeline, camera)
-                : (verifyM2
-                    ? rs::runMilestone2Verification(window, pipeline, camera)
-                    : runMilestone1Verification(window, pipeline, camera)));
+    if (verifyAll || verifyM1 || verifyM2 || verifyM3 || verifyM4 || verifyM5) {
+        bool ok = verifyAll
+            ? rs::runFullVerificationSuite(window, pipeline, camera, runMilestone1Verification)
+            : (verifyM5
+                ? rs::runMilestone5Verification(window, pipeline, camera)
+                : (verifyM4
+                    ? rs::runMilestone4Verification(window, pipeline, camera)
+                    : (verifyM3
+                        ? rs::runMilestone3Verification(window, pipeline, camera)
+                        : (verifyM2
+                            ? rs::runMilestone2Verification(window, pipeline, camera)
+                            : runMilestone1Verification(window, pipeline, camera)))));
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
@@ -399,6 +422,9 @@ int main(int argc, char** argv) {
     double lastMouseY = 0.0;
     float uiFontScale = 1.0f;
     float observerBetaFwd = 0.0f;
+    int seqPresetIdx = 0;
+    int seqFrames = 30;
+    int seqSpp = 8;
 
     char hdrPathBuf[512] = "";
     char exportMsg[256] = "";
@@ -485,7 +511,7 @@ int main(int argc, char** argv) {
 
             ImGui::SetNextWindowPos(ImVec2(14.0f * dpiScale, 14.0f * dpiScale), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize(ImVec2(430.0f * dpiScale, 680.0f * dpiScale), ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("Relativity Studio (M4 Volumetric & Accel)")) {
+            if (ImGui::Begin("Relativity Studio (M6 Full Suite)")) {
                 ImGui::TextWrapped("GPU: %s", glRenderer ? glRenderer : "Unknown");
                 if (ImGui::SliderFloat("UI Scale", &uiFontScale, 0.75f, 2.0f, "%.2fx")) {
                     io.FontGlobalScale = uiFontScale;
@@ -494,8 +520,8 @@ int main(int argc, char** argv) {
 
                 const auto& tel = pipeline.telemetry();
                 ImGui::Text("Viewport FPS: %.1f (%.2f ms)", smoothFps, smoothFrameMs);
-                ImGui::Text("Raymarch Kernel: %.3f ms | Res: %dx%d",
-                            tel.computeKernelMs, tel.renderWidth, tel.renderHeight);
+                ImGui::Text("Raymarch: %.3f ms | Bloom: %.3f ms | Res: %dx%d",
+                            tel.computeKernelMs, tel.bloomMs, tel.renderWidth, tel.renderHeight);
                 ImGui::Text("SPP: %d | Avg/Max Steps: %.1f / %u | Trapped: %.1f%%",
                             tel.accumulatedSamples, tel.avgStepsPerRay, tel.maxStepsPerRay,
                             tel.trappedFraction * 100.0);
@@ -539,6 +565,30 @@ int main(int argc, char** argv) {
                     bool ok = pipeline.exportFrameHdr(out, camera, cfg.offlineAccum ? cfg.targetOfflineSpp : 16);
                     std::snprintf(exportMsg, sizeof(exportMsg), "%s: %s",
                                   ok ? "Exported HDR" : "HDR export failed", out.string().c_str());
+                }
+                ImGui::Combo("Offline Sequence", &seqPresetIdx, "Kerr a=0.99 Flyby\0Wormhole Throat Approach\0");
+                ImGui::SliderInt("Seq Frames", &seqFrames, 8, 240);
+                ImGui::SliderInt("Seq SPP", &seqSpp, 4, 64);
+                if (ImGui::Button("Export Sequence")) {
+                    rs::SequenceConfig seqCfg;
+                    seqCfg.preset = static_cast<rs::SequencePreset>(seqPresetIdx);
+                    seqCfg.outputDir = std::filesystem::current_path() / "exports" /
+                        (seqPresetIdx == 0 ? "seq_kerr" : "seq_wormhole");
+                    seqCfg.frameCount = seqFrames;
+                    seqCfg.sppPerFrame = seqSpp;
+                    seqCfg.width = 1280;
+                    seqCfg.height = 720;
+                    std::string summary;
+                    rs::exportCameraSequence(pipeline, camera, seqCfg, summary);
+                    std::snprintf(exportMsg, sizeof(exportMsg), "%s", summary.c_str());
+                }
+                if (ImGui::Button("Run Full Verification (--verify)")) {
+                    rs::VerificationSuiteResult suiteRes;
+                    bool ok = rs::runFullVerificationSuite(window, pipeline, camera,
+                                                           runMilestone1Verification, &suiteRes);
+                    std::snprintf(exportMsg, sizeof(exportMsg), "%s (%.1fs): %s",
+                                  ok ? "All M1-M5 checks PASSED" : "Some verification checks FAILED",
+                                  suiteRes.totalSeconds, suiteRes.reportPath.string().c_str());
                 }
                 if (exportMsg[0] != '\0') {
                     ImGui::TextWrapped("%s", exportMsg);
@@ -655,6 +705,13 @@ int main(int argc, char** argv) {
                 ImGui::SliderFloat("Star / Skybox Intensity", &cfg.starIntensity, 0.1f, 5.0f);
                 ImGui::SliderFloat("Exposure", &cfg.exposure, 0.1f, 5.0f);
                 ImGui::Combo("Tone Mapping", &cfg.toneMapMode, "Linear Clamped\0ACES Filmic\0");
+                ImGui::Checkbox("Physical Bloom", &cfg.bloomEnabled);
+                if (cfg.bloomEnabled) {
+                    ImGui::SliderFloat("Bloom Strength", &cfg.bloomStrength, 0.0f, 1.0f, "%.2f");
+                    ImGui::SliderFloat("Bloom Threshold", &cfg.bloomThreshold, 0.2f, 4.0f, "%.2f");
+                    ImGui::SliderFloat("Bloom Soft Knee", &cfg.bloomKnee, 0.05f, 1.0f, "%.2f");
+                    ImGui::SliderFloat("Bloom Radius", &cfg.bloomRadius, 0.5f, 3.0f, "%.2f");
+                }
                 ImGui::Combo("Diagnostic View", &cfg.debugView,
                              "Beauty\0Ray Direction RGB\0Step-count Heatmap\0g-Factor Redshift Map\0");
 
