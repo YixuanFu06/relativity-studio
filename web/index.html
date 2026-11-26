@@ -239,7 +239,7 @@
   <aside id="ui-panel">
     <div class="panel-header">
       <h1>Relativity Studio</h1>
-      <span class="badge">WebGL2 Realtime</span>
+      <span class="badge" id="backend-badge">WebGL2 Realtime</span>
     </div>
     <div class="panel-body">
       <div class="telemetry" id="telemetry">
@@ -248,6 +248,15 @@
       </div>
 
       <div class="section-title">Performance &amp; Preset</div>
+      <div class="row">
+        <label for="backendSelect">Render Backend</label>
+        <div class="ctrl">
+          <select id="backendSelect">
+            <option value="webgl2">WebGL2 (Browser GPU)</option>
+            <option value="cuda">CUDA (RTX Server GPU)</option>
+          </select>
+        </div>
+      </div>
       <div class="btn-row">
         <button id="preset-fast">Fast (0.5x)</button>
         <button id="preset-bal">Balanced (0.75x)</button>
@@ -876,6 +885,15 @@ void main() {
     fragColor = vec4(col, 1.0);
 }`;
 
+    const FS_BLIT = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTex;
+void main() {
+    fragColor = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
+}`;
+
     function compileShader(type, src) {
       const sh = gl.createShader(type);
       gl.shaderSource(sh, src);
@@ -905,17 +923,25 @@ void main() {
       return prog;
     }
 
-    let progRay, progExtract, progBlur, progPresent;
+    let progRay, progExtract, progBlur, progPresent, progBlit;
     try {
       progRay = createProgram(VS_QUAD, FS_RAYMARCH);
       progExtract = createProgram(VS_QUAD, FS_BLOOM_EXTRACT);
       progBlur = createProgram(VS_QUAD, FS_BLUR);
       progPresent = createProgram(VS_QUAD, FS_PRESENT);
+      progBlit = createProgram(VS_QUAD, FS_BLIT);
     } catch (err) {
       document.getElementById("error-banner").style.display = "flex";
       document.getElementById("error-text").textContent = String(err);
       return;
     }
+
+    const cudaTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, cudaTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
@@ -945,8 +971,13 @@ void main() {
     let rtScene = null, rtBloomA = null, rtBloomB = null;
     let renderW = 0, renderH = 0;
 
+    const urlParams = new URLSearchParams(window.location.search);
+    const reqBackend = (urlParams.get("backend") || "").toLowerCase();
+    const wantCuda = reqBackend === "cuda" || urlParams.get("cuda") === "1";
+
     // Camera state: angled slightly above equatorial plane so black hole shadow & beamed disk dominate frame
     const state = {
+      backend: wantCuda ? "cuda" : "webgl2",
       renderScale: 0.80,
       camMode: 0, // 0: Orbit, 1: Free-Flight
       orbitYaw: 0.22,
@@ -1164,6 +1195,44 @@ void main() {
     }
 
     const telemetryEl = document.getElementById("telemetry");
+    const backendBadge = document.getElementById("backend-badge");
+    const backendSelect = document.getElementById("backendSelect");
+    let cudaDeviceName = "CUDA GPU";
+    let cudaBusy = false;
+    let cudaKernelMs = 0.0;
+    let cudaHasFrame = false;
+
+    function updateBackendUI() {
+      backendSelect.value = state.backend;
+      backendBadge.textContent = state.backend === "cuda" ? `CUDA: ${cudaDeviceName}` : "WebGL2 Realtime";
+    }
+    backendSelect.addEventListener("change", e => {
+      state.backend = e.target.value;
+      cudaHasFrame = false;
+      updateBackendUI();
+    });
+    updateBackendUI();
+
+    if (window.location.protocol.startsWith("http")) {
+      fetch("/cuda/info").then(r => r.json()).then(info => {
+        if (info && info.available) {
+          cudaDeviceName = info.device || "NVIDIA CUDA";
+          updateBackendUI();
+        } else if (state.backend === "cuda") {
+          state.backend = "webgl2";
+          updateBackendUI();
+        }
+      }).catch(() => {
+        if (state.backend === "cuda") {
+          state.backend = "webgl2";
+          updateBackendUI();
+        }
+      });
+    } else if (state.backend === "cuda") {
+      state.backend = "webgl2";
+      updateBackendUI();
+    }
+
     let lastTime = performance.now();
     let fpsSmooth = 60.0;
     let frameMsSmooth = 16.6;
@@ -1181,6 +1250,64 @@ void main() {
       ensureRenderTargets();
       const { forward, right, up } = getCameraBasis();
       const tanHalfFov = Math.tan((state.fovDeg * Math.PI / 180.0) * 0.5);
+
+      if (state.backend === "cuda") {
+        if (!cudaBusy) {
+          cudaBusy = true;
+          const params = [
+            now * 0.001,
+            state.camPos[0], state.camPos[1], state.camPos[2],
+            forward[0], forward[1], forward[2],
+            right[0], right[1], right[2],
+            up[0], up[1], up[2],
+            tanHalfFov,
+            state.observerBeta,
+            state.metricType,
+            state.integratorType,
+            state.maxSteps,
+            state.bhMass,
+            state.kerrSpin,
+            state.diskEnabled ? 1 : 0,
+            state.volumetricDisk ? 1 : 0,
+            state.beamingEnabled ? 1 : 0,
+            state.diskTemp,
+            state.diskDensity,
+            state.gridOpacity,
+            state.debugView,
+            state.exposure
+          ];
+          const w = renderW, h = renderH;
+          fetch("/cuda/render", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ width: w, height: h, params })
+          }).then(async resp => {
+            if (!resp.ok) throw new Error("CUDA HTTP " + resp.status);
+            cudaKernelMs = parseFloat(resp.headers.get("X-Render-Ms") || "0");
+            const buf = await resp.arrayBuffer();
+            const px = new Uint8Array(buf);
+            if (px.byteLength === w * h * 4) {
+              gl.bindTexture(gl.TEXTURE_2D, cudaTex);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+              cudaHasFrame = true;
+            }
+          }).catch(() => {
+            state.backend = "webgl2";
+            updateBackendUI();
+          }).finally(() => {
+            cudaBusy = false;
+          });
+        }
+        if (cudaHasFrame) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.useProgram(progBlit);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, cudaTex);
+          gl.uniform1i(gl.getUniformLocation(progBlit, "uTex"), 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+      } else {
 
       // 1. Geodesic Raymarch Pass -> rtScene
       gl.bindFramebuffer(gl.FRAMEBUFFER, rtScene.fbo);
@@ -1249,14 +1376,17 @@ void main() {
       gl.uniform1f(gl.getUniformLocation(progPresent, "uExposure"), state.exposure);
       gl.uniform1i(gl.getUniformLocation(progPresent, "uSkipTonemap"), state.debugView !== 0 ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
 
       const distNow = Math.hypot(state.camPos[0], state.camPos[1], state.camPos[2]);
+      const kernelTxt = state.backend === "cuda" ? ` | CUDA: ${cudaKernelMs.toFixed(1)} ms` : "";
       telemetryEl.innerHTML =
-        `FPS: ${fpsSmooth.toFixed(1)} | Frame: ${frameMsSmooth.toFixed(1)} ms<br>` +
+        `FPS: ${fpsSmooth.toFixed(1)} | Frame: ${frameMsSmooth.toFixed(1)} ms${kernelTxt}<br>` +
         `Res: ${renderW}x${renderH} | Dist: ${distNow.toFixed(2)}M`;
 
       if (window.location.protocol.startsWith("http") && now - lastReportMs >= 1000.0) {
         lastReportMs = now;
+        const activeRenderer = state.backend === "cuda" ? `CUDA (${cudaDeviceName})` : glRendererName;
         fetch("/telemetry", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1267,7 +1397,7 @@ void main() {
             height: renderH,
             dist: Number(distNow.toFixed(2)),
             scale: state.renderScale,
-            renderer: glRendererName
+            renderer: activeRenderer
           })
         }).catch(() => {});
       }
