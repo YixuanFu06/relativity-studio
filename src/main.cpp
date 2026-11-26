@@ -302,6 +302,10 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--verify") == 0) verifyAll = true;
     }
 
+    glfwSetErrorCallback([](int error, const char* description) {
+        std::cerr << "GLFW Error (" << error << "): " << (description ? description : "unknown") << "\n";
+    });
+
     if (!glfwInit()) {
         std::cerr << "Failed to initialize GLFW.\n";
         return 1;
@@ -314,7 +318,7 @@ int main(int argc, char** argv) {
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     }
 
-    // Query monitor DPI & workarea so initial window & UI scale fit high-DPI Windows laptops cleanly
+    // Query monitor DPI, native aspect ratio, and workarea so the initial window matches the screen aspect ratio
     float dpiScale = 1.0f;
     int initWinW = 1280;
     int initWinH = 720;
@@ -323,10 +327,31 @@ int main(int argc, char** argv) {
         glfwGetMonitorContentScale(primary, &xscale, &yscale);
         dpiScale = std::max(1.0f, std::max(xscale, yscale));
 
-        int wx = 0, wy = 0, ww = 1920, wh = 1080;
+        int screenW = 1920, screenH = 1080;
+        if (const GLFWvidmode* mode = glfwGetVideoMode(primary)) {
+            if (mode->width > 0 && mode->height > 0) {
+                screenW = mode->width;
+                screenH = mode->height;
+            }
+        }
+
+        int wx = 0, wy = 0, ww = 0, wh = 0;
         glfwGetMonitorWorkarea(primary, &wx, &wy, &ww, &wh);
-        initWinW = std::min(static_cast<int>(1280.0f * dpiScale), static_cast<int>(ww * 0.90f));
-        initWinH = std::min(static_cast<int>(720.0f * dpiScale), static_cast<int>(wh * 0.88f));
+        if (ww <= 0 || wh <= 0) {
+            ww = screenW;
+            wh = screenH;
+        }
+
+        const float aspect = static_cast<float>(screenW) / static_cast<float>(screenH);
+        const float maxW = static_cast<float>(ww) * 0.88f;
+        const float maxH = static_cast<float>(wh) * 0.88f;
+        if (maxW / maxH > aspect) {
+            initWinH = std::max(360, static_cast<int>(std::lround(maxH)));
+            initWinW = std::max(640, static_cast<int>(std::lround(initWinH * aspect)));
+        } else {
+            initWinW = std::max(640, static_cast<int>(std::lround(maxW)));
+            initWinH = std::max(360, static_cast<int>(std::lround(initWinW / aspect)));
+        }
     }
 
     GLFWwindow* window = glfwCreateWindow(initWinW, initWinH, "Relativity Studio", nullptr, nullptr);
@@ -354,22 +379,20 @@ int main(int argc, char** argv) {
     std::filesystem::path shaderDir = resolveResourceDir(argc > 0 ? argv[0] : nullptr, "shaders");
     std::filesystem::path assetDir = resolveResourceDir(argc > 0 ? argv[0] : nullptr, "assets");
 
+    int exitCode = 0;
+    {
     rs::RenderPipeline pipeline(shaderDir, assetDir);
     if (!pipeline.init()) {
         std::cerr << "Pipeline initialization failed:\n" << pipeline.shaders().lastStatus() << "\n";
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        return 1;
-    }
+        exitCode = 1;
+    } else {
 
     rs::Camera camera;
 
     if (smokeTest) {
         bool ok = runSmokeTest(pipeline, camera);
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        return ok ? 0 : 1;
-    }
+        exitCode = ok ? 0 : 1;
+    } else {
 
     // Setup ImGui with DPI-aware crisp vector font
     IMGUI_CHECKVERSION();
@@ -403,13 +426,8 @@ int main(int argc, char** argv) {
                         : (verifyM2
                             ? rs::runMilestone2Verification(window, pipeline, camera)
                             : runMilestone1Verification(window, pipeline, camera)))));
-        ImGui_ImplOpenGL3_Shutdown();
-        ImGui_ImplGlfw_Shutdown();
-        ImGui::DestroyContext();
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        return ok ? 0 : 1;
-    }
+        exitCode = ok ? 0 : 1;
+    } else {
 
     bool vsyncEnabled = false;
     glfwSwapInterval(0);
@@ -735,12 +753,16 @@ int main(int argc, char** argv) {
 
         glfwSwapBuffers(window);
     }
+    } // end interactive loop
 
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
+    } // end non-smokeTest
+    } // end pipeline.init() ok
+    } // destroy RenderPipeline while GL context is still alive
 
     glfwDestroyWindow(window);
     glfwTerminate();
-    return 0;
+    return exitCode;
 }

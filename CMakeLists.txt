@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(RelativityStudio LANGUAGES CXX)
+project(RelativityStudio LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,13 @@ set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+if(UNIX AND NOT APPLE)
+    find_program(_WAYLAND_SCANNER wayland-scanner)
+    if(NOT _WAYLAND_SCANNER)
+        message(STATUS "wayland-scanner not found; disabling GLFW_BUILD_WAYLAND (falling back to X11)")
+        set(GLFW_BUILD_WAYLAND OFF CACHE BOOL "" FORCE)
+    endif()
+endif()
 FetchContent_Declare(
     glfw
     GIT_REPOSITORY https://github.com/glfw/glfw.git
