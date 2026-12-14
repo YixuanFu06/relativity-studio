@@ -114,17 +114,19 @@ bool runMilestone3Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
     std::cout << "\n=== Milestone 3 Quantitative & Visual Verification ===\n";
 
     auto& cfg = pipeline.config();
+    cfg = RenderConfig{}; // Reset to clean defaults so prior milestone state (e.g., gridOpacity) never leaks
 
     // ------------------------------------------------------------------------
     // Check 1: Kerr (a = 0) Degeneration vs Schwarzschild
     // ------------------------------------------------------------------------
     camera.reset();
     camera.setBeta(glm::vec3(0.0f));
-    cfg.renderScale = 0.5f;
+    cfg.renderScale = 1.0f; // 1080p minimizes discrete shadow-ring aliasing in a=0 check
     cfg.offlineAccum = false;
+    cfg.bloomEnabled = false;
     cfg.debugView = 0;
     cfg.integratorType = static_cast<int>(IntegratorType::CashKarpAdaptive);
-    cfg.adaptiveTol = 1e-4f;
+    cfg.adaptiveTol = 3e-5f;
     cfg.maxSteps = 512;
     cfg.bhMass = 1.0f;
     cfg.spinA = 0.0f;
