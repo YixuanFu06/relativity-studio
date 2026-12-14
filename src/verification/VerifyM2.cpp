@@ -53,6 +53,10 @@ bool runMilestone2Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
 
     std::cout << "\n=== Milestone 2 Quantitative & Visual Verification ===\n";
 
+    // Reset configuration so upstream checks (e.g. M1 gridOpacity/calibration sphere) do not leak
+    pipeline.config() = RenderConfig{};
+    pipeline.config().bloomEnabled = false;
+
     // ------------------------------------------------------------------------
     // 1. Schwarzschild Analytical Critical Impact Parameter & CPU Double Reference
     // ------------------------------------------------------------------------
@@ -183,12 +187,14 @@ bool runMilestone2Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
     glfwPollEvents();
     glfwSwapInterval(0);
 
-    // Build high-precision offline reference (Cash-Karp tol=1e-6, maxSteps=1024, 1 SPP centered)
+    // Build high-precision offline reference at the exact window framebuffer size (handles WSLg/HiDPI scaling)
+    int refFw = 0, refFh = 0;
+    glfwGetFramebufferSize(window, &refFw, &refFh);
     cfg.integratorType = static_cast<int>(IntegratorType::CashKarpAdaptive);
     cfg.adaptiveTol = 1e-6f;
     cfg.maxSteps = 1024;
     cfg.offlineAccum = false;
-    pipeline.renderFrame(camera, 1920, 1080);
+    pipeline.renderFrame(camera, refFw, refFh);
     glFinish();
     std::vector<float> refRgba;
     int rw = 0, rh = 0;
