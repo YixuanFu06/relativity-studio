@@ -24,8 +24,28 @@ void GpuTimer::destroy() {
     active_.fill(false);
 }
 
+void GpuTimer::setSynchronous(bool sync) {
+    if (synchronous_ != sync) {
+        drain();
+        synchronous_ = sync;
+    }
+}
+
+void GpuTimer::drain() {
+    if (queries_[0] != 0) {
+        glFinish();
+    }
+    active_.fill(false);
+    writeIndex_ = 0;
+    lastMs_ = 0.0;
+}
+
 void GpuTimer::begin() {
     if (queries_[0] == 0) return;
+    if (synchronous_) {
+        glBeginQuery(GL_TIME_ELAPSED, queries_[0]);
+        return;
+    }
     int readIdx = (writeIndex_ + 1) % kRingSize;
     if (active_[readIdx]) {
         GLuint available = 0;
@@ -43,6 +63,12 @@ void GpuTimer::begin() {
 void GpuTimer::end() {
     if (queries_[0] == 0) return;
     glEndQuery(GL_TIME_ELAPSED);
+    if (synchronous_) {
+        GLuint64 ns = 0;
+        glGetQueryObjectui64v(queries_[0], GL_QUERY_RESULT, &ns);
+        lastMs_ = static_cast<double>(ns) * 1e-6;
+        return;
+    }
     active_[writeIndex_] = true;
     writeIndex_ = (writeIndex_ + 1) % kRingSize;
 }

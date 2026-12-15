@@ -74,14 +74,27 @@ bool runSmokeTest(rs::RenderPipeline& pipeline, rs::Camera& camera) {
     }
 
     pipeline.applyPreset(rs::RuntimePreset::Realtime1080p);
-    for (int i = 0; i < 6; ++i) {
+    // Warm up GPU clocks & D3D12/OpenGL shader JIT before timing
+    for (int i = 0; i < 16; ++i) {
         pipeline.renderFrame(camera, 1920, 1080);
-        glFinish();
     }
+    pipeline.drainGpuTimers();
+    pipeline.setBenchmarkTimingMode(true);
+
+    const int kSmokeTimedFrames = 12;
+    double kernelSumMs = 0.0;
+    for (int i = 0; i < kSmokeTimedFrames; ++i) {
+        pipeline.renderFrame(camera, 1920, 1080);
+        kernelSumMs += pipeline.telemetry().computeKernelMs;
+    }
+    glFinish();
+    pipeline.setBenchmarkTimingMode(false);
+
+    const double avgKernelMs = kernelSumMs / static_cast<double>(kSmokeTimedFrames);
     const auto& tel = pipeline.telemetry();
     std::cout << "[PASS] 1080p Interactive dispatch: "
               << tel.renderWidth << "x" << tel.renderHeight
-              << ", kernel=" << tel.computeKernelMs << " ms"
+              << ", kernel=" << avgKernelMs << " ms"
               << ", avgSteps=" << tel.avgStepsPerRay
               << ", maxSteps=" << tel.maxStepsPerRay << "\n";
 
@@ -234,21 +247,19 @@ bool runMilestone1Verification(GLFWwindow* window, rs::RenderPipeline& pipeline,
 
     auto benchmarkPreset = [&](rs::RuntimePreset preset, const char* label) {
         pipeline.applyPreset(preset);
-        for (int i = 0; i < 8; ++i) {
-            int fw = 0, fh = 0;
-            glfwGetFramebufferSize(window, &fw, &fh);
-            pipeline.renderFrame(camera, fw, fh);
+        for (int i = 0; i < 16; ++i) {
+            pipeline.renderFrame(camera, 1920, 1080);
             glfwSwapBuffers(window);
         }
+        pipeline.drainGpuTimers();
+        pipeline.setBenchmarkTimingMode(true);
 
         const int kFrames = 60;
         double kernelSumMs = 0.0;
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < kFrames; ++i) {
             glfwPollEvents();
-            int fw = 0, fh = 0;
-            glfwGetFramebufferSize(window, &fw, &fh);
-            pipeline.renderFrame(camera, fw, fh);
+            pipeline.renderFrame(camera, 1920, 1080);
 
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
@@ -265,6 +276,7 @@ bool runMilestone1Verification(GLFWwindow* window, rs::RenderPipeline& pipeline,
         }
         glFinish();
         auto t1 = std::chrono::steady_clock::now();
+        pipeline.setBenchmarkTimingMode(false);
         double totalMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         double avgFrameMs = totalMs / kFrames;
         double actualFps = 1000.0 / avgFrameMs;

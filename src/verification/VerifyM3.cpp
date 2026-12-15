@@ -415,20 +415,19 @@ bool runMilestone3Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
 
     auto benchKerrPreset = [&](RuntimePreset preset, const char* label) {
         pipeline.applyPreset(preset);
-        for (int i = 0; i < 6; ++i) {
-            int fw = 0, fh = 0;
-            glfwGetFramebufferSize(window, &fw, &fh);
-            pipeline.renderFrame(camera, fw, fh);
+        for (int i = 0; i < 16; ++i) {
+            pipeline.renderFrame(camera, 1920, 1080);
             glfwSwapBuffers(window);
         }
+        pipeline.drainGpuTimers();
+        pipeline.setBenchmarkTimingMode(true);
+
         const int kFrames = 24;
         double kernelSum = 0.0;
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < kFrames; ++i) {
             glfwPollEvents();
-            int fw = 0, fh = 0;
-            glfwGetFramebufferSize(window, &fw, &fh);
-            pipeline.renderFrame(camera, fw, fh);
+            pipeline.renderFrame(camera, 1920, 1080);
 
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
@@ -444,6 +443,7 @@ bool runMilestone3Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
         }
         glFinish();
         auto t1 = std::chrono::steady_clock::now();
+        pipeline.setBenchmarkTimingMode(false);
         double totalMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         double avgFrameMs = totalMs / kFrames;
         double actualFps = 1000.0 / avgFrameMs;

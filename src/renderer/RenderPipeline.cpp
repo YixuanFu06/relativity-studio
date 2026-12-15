@@ -208,6 +208,18 @@ void RenderPipeline::resetAccumulation() {
     accumTex_.clearZero();
 }
 
+void RenderPipeline::setBenchmarkTimingMode(bool enabled) {
+    kernelTimer_.setSynchronous(enabled);
+    bloomTimer_.setSynchronous(enabled);
+}
+
+void RenderPipeline::drainGpuTimers() {
+    kernelTimer_.drain();
+    bloomTimer_.drain();
+    telemetry_.computeKernelMs = 0.0;
+    telemetry_.bloomMs = 0.0;
+}
+
 bool RenderPipeline::reloadShaders() {
     bool ok = shaders_.reloadAll();
     if (ok) {

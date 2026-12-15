@@ -187,14 +187,12 @@ bool runMilestone2Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
     glfwPollEvents();
     glfwSwapInterval(0);
 
-    // Build high-precision offline reference at the exact window framebuffer size (handles WSLg/HiDPI scaling)
-    int refFw = 0, refFh = 0;
-    glfwGetFramebufferSize(window, &refFw, &refFh);
+    // Build high-precision offline reference at fixed 1920x1080 logical base (renderScale=0.5 -> 960x540, immune to WSLg 2x DPI)
     cfg.integratorType = static_cast<int>(IntegratorType::CashKarpAdaptive);
     cfg.adaptiveTol = 1e-6f;
     cfg.maxSteps = 1024;
     cfg.offlineAccum = false;
-    pipeline.renderFrame(camera, refFw, refFh);
+    pipeline.renderFrame(camera, 1920, 1080);
     glFinish();
     std::vector<float> refRgba;
     int rw = 0, rh = 0;
@@ -210,21 +208,19 @@ bool runMilestone2Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
         cfg.maxSteps = maxSteps;
         cfg.offlineAccum = false;
 
-        for (int i = 0; i < 6; ++i) {
-            int fw = 0, fh = 0;
-            glfwGetFramebufferSize(window, &fw, &fh);
-            pipeline.renderFrame(camera, fw, fh);
+        for (int i = 0; i < 16; ++i) {
+            pipeline.renderFrame(camera, 1920, 1080);
             glfwSwapBuffers(window);
         }
+        pipeline.drainGpuTimers();
+        pipeline.setBenchmarkTimingMode(true);
 
         const int kFrames = 30;
         double kernelSum = 0.0;
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < kFrames; ++i) {
             glfwPollEvents();
-            int fw = 0, fh = 0;
-            glfwGetFramebufferSize(window, &fw, &fh);
-            pipeline.renderFrame(camera, fw, fh);
+            pipeline.renderFrame(camera, 1920, 1080);
 
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
@@ -237,6 +233,7 @@ bool runMilestone2Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
         }
         glFinish();
         auto t1 = std::chrono::steady_clock::now();
+        pipeline.setBenchmarkTimingMode(false);
         double totalMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         double fps = (kFrames * 1000.0) / totalMs;
         double avgKernel = kernelSum / kFrames;

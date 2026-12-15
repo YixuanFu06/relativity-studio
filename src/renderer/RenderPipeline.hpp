@@ -139,6 +139,8 @@ public:
     const std::string& skyboxLabel() const { return skyboxTex_.loadedPath(); }
 
     void resetAccumulation();
+    void setBenchmarkTimingMode(bool enabled);
+    void drainGpuTimers();
 
 private:
     void ensureRenderTargetSize(int width, int height);

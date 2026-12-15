@@ -83,7 +83,7 @@ private:
     GLuint binding_ = 0;
 };
 
-/// Non-blocking ring-buffered GL_TIME_ELAPSED GPU timer.
+/// Ring-buffered GL_TIME_ELAPSED GPU timer with optional synchronous benchmark mode.
 class GpuTimer {
 public:
     GpuTimer() = default;
@@ -94,6 +94,9 @@ public:
 
     void init();
     void destroy();
+
+    void setSynchronous(bool sync);
+    void drain();
 
     void begin();
     void end();
@@ -106,6 +109,7 @@ private:
     std::array<bool, kRingSize> active_{};
     int writeIndex_ = 0;
     double lastMs_ = 0.0;
+    bool synchronous_ = false;
 };
 
 class Texture2D {
