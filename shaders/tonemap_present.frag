@@ -21,6 +21,7 @@ void main() {
     vec3 hdrTotal = hdr + uBloomParams.x * bloom;
     vec3 exposed = hdrTotal * uPostParams.x;
     vec3 mapped = (uModeFlags.z == 1) ? acesFilmic(exposed) : clamp(exposed, 0.0, 1.0);
+    // [RESTORED-D7] Desktop exact IEC linearToSrgb
     vec3 srgb = linearToSrgb(mapped);
     FragColor = vec4(srgb, 1.0);
 }

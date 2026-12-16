@@ -4,7 +4,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #include "common.glsl"
 
 layout(rgba32f, binding = 0) uniform image2D uAccumTex;
-layout(rgba32f, binding = 1) uniform writeonly image2D uHdrOutTex;
+layout(rgba16f, binding = 1) uniform writeonly image2D uHdrOutTex;
 layout(binding = 2) uniform sampler2D uSkyboxTex;
 layout(binding = 3) uniform sampler2D uSkyboxBTex;
 layout(binding = 4) uniform sampler2D uBlackbodyLutTex;
@@ -107,7 +107,8 @@ void main() {
         } else if (tr.outcome == 1) {
             radiance = tr.accumDisk;
         } else {
-            vec3 bg = sampleUniverseSkybox(tr.finalDir, tr.outcome == 2, gCam);
+            float lensedDilution = (metric == 0) ? 1.0 : smoothstep(0.15, 0.78, dot(zamoDir, normalize(tr.finalDir)));
+            vec3 bg = sampleUniverseSkybox(tr.finalDir, tr.outcome == 2, gCam, lensedDilution);
             radiance = tr.accumDisk + tr.transmittance * bg;
         }
     } else if (debugView == 1) {
@@ -119,22 +120,23 @@ void main() {
         radiance = diagnosticRedshiftColor(tr.primaryG);
     }
 
-    vec4 sampleVal = vec4(radiance, 1.0);
-    vec4 resolved = sampleVal;
-
-    if (offlineAccum && accumCount > 0) {
-        vec4 prev = imageLoad(uAccumTex, px);
-        float w = 1.0 / float(accumCount + 1);
-        resolved = mix(prev, sampleVal, w);
+    vec4 resolved = vec4(radiance, 1.0);
+    if (offlineAccum) {
+        if (accumCount > 0) {
+            vec4 prev = imageLoad(uAccumTex, px);
+            float w = 1.0 / float(accumCount + 1);
+            resolved = mix(prev, resolved, w);
+        }
+        imageStore(uAccumTex, px, resolved);
     }
-
-    imageStore(uAccumTex, px, resolved);
     imageStore(uHdrOutTex, px, resolved);
 
-    atomicAdd(uStats.totalSteps, tr.steps);
-    atomicMax(uStats.maxSteps, tr.steps);
-    atomicAdd(uStats.rayCount, 1u);
-    if (tr.outcome == 1) {
-        atomicAdd(uStats.trappedCount, 1u);
+    if (uTimeParams.z > 0.5) {
+        atomicAdd(uStats.totalSteps, tr.steps);
+        atomicMax(uStats.maxSteps, tr.steps);
+        atomicAdd(uStats.rayCount, 1u);
+        if (tr.outcome == 1) {
+            atomicAdd(uStats.trappedCount, 1u);
+        }
     }
 }

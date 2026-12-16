@@ -122,13 +122,15 @@ std::vector<float> generateTurbulentDiskVolume() {
                 float sx = rCyl * std::cos(phiShear);
                 float sz = rCyl * std::sin(phiShear);
 
-                float coarse = fbm4(sx * 3.8f + 1.5f, ny * 2.6f, sz * 3.8f - 1.2f);
-                float fine = fbm4(sx * 9.5f - 2.3f, ny * 5.2f + 1.1f, sz * 9.5f + 0.7f);
-                float spiralFilament = 0.5f + 0.5f * std::sin(rCyl * 18.0f + 2.0f * phiShear + 2.5f * coarse);
+                float coarse = fbm4(sx * 4.2f + 1.5f, ny * 2.4f, sz * 4.2f - 1.2f);
+                float fine = fbm4(sx * 11.5f - 2.3f, ny * 5.6f + 1.1f, sz * 11.5f + 0.7f);
+                float wispy = fbm4(sx * 22.0f + 0.4f, ny * 8.0f - 0.9f, sz * 22.0f + 2.1f);
+                float spiralFilament = 0.5f + 0.5f * std::sin(rCyl * 24.0f + 3.0f * phiShear + 3.2f * coarse);
 
-                float val = 0.45f * coarse + 0.30f * fine + 0.25f * spiralFilament;
-                // Smooth contrast curve preserving [0, 1] dynamic range
-                val = std::clamp((val - 0.18f) / 0.68f, 0.0f, 1.0f);
+                float val = 0.36f * coarse + 0.28f * fine + 0.16f * wispy + 0.20f * spiralFilament;
+                // Carve dark transparent gaps between luminous smoky filaments
+                val = std::clamp((val - 0.24f) / 0.58f, 0.0f, 1.0f);
+                val = std::pow(val, 1.55f);
                 vol[static_cast<size_t>((iz * kVolH + iy) * kVolW + ix)] = val;
             }
         }
@@ -140,7 +142,8 @@ OccupancyGridResult buildDiskOccupancyGrid(const std::vector<float>& volField,
                                            float diskInnerR,
                                            float diskOuterR,
                                            float diskHalfHeight,
-                                           float volTurbulence) {
+                                           float volTurbulence,
+                                           bool rotationInvariant) {
     OccupancyGridResult res;
     res.occBoxR = std::max(diskOuterR + 0.5f, 2.0f);
     float safeH = std::max(diskHalfHeight, 0.02f);
@@ -179,7 +182,10 @@ OccupancyGridResult buildDiskOccupancyGrid(const std::vector<float>& volField,
                         float innerEdge = smoothstep01(std::clamp((rCyl - diskInnerR) / 0.45f, 0.0f, 1.0f));
                         float outerEdge = 1.0f - smoothstep01(std::clamp((rCyl - (diskOuterR - 3.0f)) / 3.0f, 0.0f, 1.0f));
                         float rNorm = std::max(rCyl / std::max(diskInnerR, 1e-4f), 1.0001f);
-                        float radialDensity = innerEdge * outerEdge * std::pow(rNorm, -1.15f);
+                        float tNorm = std::clamp((rCyl - diskInnerR) / std::max(diskOuterR - diskInnerR, 1e-4f), 0.0f, 1.0f);
+                        float rPow = std::pow(std::max(1.0f - tNorm, 0.0f), 1.15f);
+                        float rPower = std::pow(rNorm, -0.75f);
+                        float radialDensity = innerEdge * outerEdge * (rPow + 0.35f * (rPower - rPow));
                         if (radialDensity <= 1e-4f) continue;
 
                         float vu = (px / res.occBoxR) * 0.5f + 0.5f;
@@ -194,8 +200,10 @@ OccupancyGridResult buildDiskOccupancyGrid(const std::vector<float>& volField,
                             float vertProfile = (0.39894228f / safeH) * std::exp(-0.5f * yNorm * yNorm) * vertCutoff;
 
                             float vv = (py / res.occBoxH) * 0.5f + 0.5f;
-                            float turbSample = volField.empty() ? 0.5f : sampleTrilinearVolume(volField, vu, vv, vw);
-                            float turbMod = 1.0f + volTurbulence * ((0.15f + 1.45f * turbSample) - 1.0f);
+                            float turbSample = rotationInvariant
+                                ? 1.0f
+                                : (volField.empty() ? 0.5f : sampleTrilinearVolume(volField, vu, vv, vw));
+                            float turbMod = 1.0f + volTurbulence * ((0.32f + 1.38f * turbSample) - 1.0f);
 
                             float dens = radialDensity * vertProfile * turbMod;
                             if (dens > maxDens) maxDens = dens;

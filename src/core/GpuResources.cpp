@@ -90,6 +90,23 @@ void Texture2D::createRgba32f(int width, int height, GLenum filter, GLenum wrap)
     clearZero();
 }
 
+void Texture2D::createRgba16f(int width, int height, GLenum filter, GLenum wrap) {
+    if (handle_ != 0 && width_ == width && height_ == height) {
+        return;
+    }
+    destroy();
+    width_ = std::max(1, width);
+    height_ = std::max(1, height);
+
+    glCreateTextures(GL_TEXTURE_2D, 1, &handle_);
+    glTextureStorage2D(handle_, 1, GL_RGBA16F, width_, height_);
+    glTextureParameteri(handle_, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(filter));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_S, static_cast<GLint>(wrap));
+    glTextureParameteri(handle_, GL_TEXTURE_WRAP_T, static_cast<GLint>(wrap));
+    clearZero();
+}
+
 void Texture2D::createFromRgba32fData(int width, int height, const float* data, GLenum filter, GLenum wrap) {
     destroy();
     width_ = std::max(1, width);

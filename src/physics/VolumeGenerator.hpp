@@ -5,9 +5,9 @@
 
 namespace rs::physics {
 
-inline constexpr int kVolW = 128;
-inline constexpr int kVolH = 32;
-inline constexpr int kVolD = 128;
+inline constexpr int kVolW = 64;
+inline constexpr int kVolH = 16;
+inline constexpr int kVolD = 64;
 
 inline constexpr int kOccW = 32;
 inline constexpr int kOccH = 16;
@@ -29,6 +29,7 @@ OccupancyGridResult buildDiskOccupancyGrid(const std::vector<float>& volField,
                                            float diskInnerR,
                                            float diskOuterR,
                                            float diskHalfHeight,
-                                           float volTurbulence);
+                                           float volTurbulence,
+                                           bool rotationInvariant = true);
 
 } // namespace rs::physics

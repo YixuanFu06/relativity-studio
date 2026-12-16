@@ -48,6 +48,9 @@ bool configRequiresAccumReset(const RenderConfig& a, const RenderConfig& b) {
            a.earlyTermEnabled != b.earlyTermEnabled ||
            a.leapfrogEnabled != b.leapfrogEnabled ||
            a.occupancyGridEnabled != b.occupancyGridEnabled ||
+           a.diskRotationEnabled != b.diskRotationEnabled ||
+           ((a.offlineAccum && b.offlineAccum) && std::abs(a.diskTime - b.diskTime) > 1e-5f) ||
+           std::abs(a.diskFlowCycle - b.diskFlowCycle) > 1e-4f ||
            std::abs(a.gridOpacity - b.gridOpacity) > 1e-5f ||
            std::abs(a.starIntensity - b.starIntensity) > 1e-5f ||
            std::abs(a.renderScale - b.renderScale) > 1e-5f ||
@@ -134,6 +137,7 @@ bool RenderPipeline::init() {
 
 void RenderPipeline::rebuildOccupancyGridIfNeeded() {
     bool changed = (occupancyGridTex_.handle() == 0) ||
+                   cachedOccRotInv_ != config_.diskRotationEnabled ||
                    std::abs(cachedOccInnerR_ - config_.diskInnerR) > 1e-4f ||
                    std::abs(cachedOccOuterR_ - config_.diskOuterR) > 1e-4f ||
                    std::abs(cachedOccHalfH_ - config_.diskHalfHeight) > 1e-4f ||
@@ -144,7 +148,8 @@ void RenderPipeline::rebuildOccupancyGridIfNeeded() {
                                                config_.diskInnerR,
                                                config_.diskOuterR,
                                                config_.diskHalfHeight,
-                                               config_.volTurbulence);
+                                               config_.volTurbulence,
+                                               config_.diskRotationEnabled);
     occBoxR_ = occ.occBoxR;
     occBoxH_ = occ.occBoxH;
     occMinCellSize_ = occ.minCellSize;
@@ -161,28 +166,38 @@ void RenderPipeline::rebuildOccupancyGridIfNeeded() {
     cachedOccOuterR_ = config_.diskOuterR;
     cachedOccHalfH_ = config_.diskHalfHeight;
     cachedOccTurb_ = config_.volTurbulence;
+    cachedOccRotInv_ = config_.diskRotationEnabled;
 }
 
 void RenderPipeline::applyPreset(RuntimePreset preset) {
     config_.preset = preset;
     switch (preset) {
         case RuntimePreset::DevIGPU:
-            config_.renderScale = 0.5f;
+            config_.renderScale = 0.50f;
             config_.offlineAccum = false;
-            config_.maxSteps = 220;
-            config_.adaptiveTol = 3e-4f;
+            config_.maxSteps = 240;
+            config_.adaptiveTol = 2e-4f;
             config_.fixedStepSize = 0.14f;
             config_.spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
-            config_.volStepSize = 0.32f;
+            config_.volStepSize = 0.28f;
+            break;
+        case RuntimePreset::Balanced:
+            config_.renderScale = 0.75f;
+            config_.offlineAccum = false;
+            config_.maxSteps = 220;
+            config_.adaptiveTol = 2e-4f;
+            config_.fixedStepSize = 0.13f;
+            config_.spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
+            config_.volStepSize = 0.22f;
             break;
         case RuntimePreset::Realtime1080p:
             config_.renderScale = 1.0f;
             config_.offlineAccum = false;
-            config_.maxSteps = 260;
+            config_.maxSteps = 320;
             config_.adaptiveTol = 1e-4f;
             config_.fixedStepSize = 0.12f;
             config_.spectralMode = static_cast<int>(SpectralMode::SpectralLUT);
-            config_.volStepSize = 0.26f;
+            config_.volStepSize = 0.18f;
             break;
         case RuntimePreset::OfflineHQ:
             config_.renderScale = 1.0f;
@@ -205,12 +220,17 @@ void RenderPipeline::applyPreset(RuntimePreset preset) {
 
 void RenderPipeline::resetAccumulation() {
     accumCount_ = 0;
-    accumTex_.clearZero();
+    if (config_.offlineAccum) {
+        accumTex_.clearZero();
+    }
 }
 
 void RenderPipeline::setBenchmarkTimingMode(bool enabled) {
     kernelTimer_.setSynchronous(enabled);
     bloomTimer_.setSynchronous(enabled);
+    if (enabled) {
+        collectStats_ = true;
+    }
 }
 
 void RenderPipeline::drainGpuTimers() {
@@ -248,7 +268,7 @@ void RenderPipeline::ensureRenderTargetSize(int width, int height) {
     int rh = std::max(1, static_cast<int>(std::round(static_cast<float>(height) * config_.renderScale)));
     if (rw != accumTex_.width() || rh != accumTex_.height()) {
         accumTex_.createRgba32f(rw, rh, GL_LINEAR, GL_CLAMP_TO_EDGE);
-        hdrOutTex_.createRgba32f(rw, rh, GL_LINEAR, GL_CLAMP_TO_EDGE);
+        hdrOutTex_.createRgba16f(rw, rh, GL_LINEAR, GL_CLAMP_TO_EDGE);
         ensureBloomMipSizes(rw, rh);
         accumCount_ = 0;
     }
@@ -258,7 +278,7 @@ void RenderPipeline::ensureBloomMipSizes(int rw, int rh) {
     for (int m = 0; m < kBloomMips; ++m) {
         int mw = std::max(1, rw >> (m + 1));
         int mh = std::max(1, rh >> (m + 1));
-        bloomMips_[m].createRgba32f(mw, mh, GL_LINEAR, GL_CLAMP_TO_EDGE);
+        bloomMips_[m].createRgba16f(mw, mh, GL_LINEAR, GL_CLAMP_TO_EDGE);
     }
 }
 
@@ -276,7 +296,7 @@ void RenderPipeline::runBloomPass() {
     bloomTimer_.begin();
     glUseProgram(prog);
 
-    // Downsample chain (mip 0 uses Soft-Knee Prefilter + Karis weighting)
+    // [RESTORED-D6] 5-level Jimenez 13-tap downsample (with Karis weighting) + 3x3 tent upsample
     for (int m = 0; m < kBloomMips; ++m) {
         GLuint srcTex = (m == 0) ? hdrOutTex_.handle() : bloomMips_[m - 1].handle();
         int mw = bloomMips_[m].width();
@@ -287,7 +307,7 @@ void RenderPipeline::runBloomPass() {
         glUniform2i(sizeLoc, mw, mh);
 
         glBindTextureUnit(0, srcTex);
-        glBindImageTexture(0, bloomMips_[m].handle(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+        glBindImageTexture(0, bloomMips_[m].handle(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
 
         GLuint gx = static_cast<GLuint>((mw + 15) / 16);
         GLuint gy = static_cast<GLuint>((mh + 15) / 16);
@@ -295,7 +315,6 @@ void RenderPipeline::runBloomPass() {
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     }
 
-    // Progressive 3x3 tent upsample + additive blend back to mip 0
     for (int m = kBloomMips - 2; m >= 0; --m) {
         GLuint srcTex = bloomMips_[m + 1].handle();
         int mw = bloomMips_[m].width();
@@ -306,7 +325,7 @@ void RenderPipeline::runBloomPass() {
         glUniform2i(sizeLoc, mw, mh);
 
         glBindTextureUnit(0, srcTex);
-        glBindImageTexture(0, bloomMips_[m].handle(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F);
+        glBindImageTexture(0, bloomMips_[m].handle(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F);
 
         GLuint gx = static_cast<GLuint>((mw + 15) / 16);
         GLuint gy = static_cast<GLuint>((mh + 15) / 16);
@@ -377,31 +396,43 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
     physData.accelFlags = glm::ivec4(config_.earlyTermEnabled ? 1 : 0,
                                      config_.leapfrogEnabled ? 1 : 0,
                                      config_.occupancyGridEnabled ? 1 : 0,
-                                     0);
+                                     config_.diskRotationEnabled ? 1 : 0);
     physData.accelParams = glm::vec4(config_.leapfrogRadius,
                                      occBoxR_,
                                      occBoxH_,
                                      occMinCellSize_);
+    // Convert dynamical black-hole time tau -> geometric coordinate time t = tau * M
+    // so Keplerian angular rate preserves physical Omega_K(r) ratios while scaling with bhMass.
+    float safeM = std::max(config_.bhMass, 1e-4f);
+    physData.timeParams = glm::vec4(config_.diskTime * safeM,
+                                    std::max(config_.diskFlowCycle, 1.0f) * safeM,
+                                    collectStats_ ? 1.0f : 0.0f,
+                                    0.0f);
     physicsUbo_.update(physData);
 
-    if (frameIndex_ > 0) {
-        RayStatsGPU prevStats = statsBuffer_.readBack();
-        if (prevStats.rayCount > 0) {
-            telemetry_.avgStepsPerRay =
-                static_cast<double>(prevStats.totalSteps) / static_cast<double>(prevStats.rayCount);
-            telemetry_.maxStepsPerRay = prevStats.maxSteps;
-            telemetry_.trappedFraction =
-                static_cast<double>(prevStats.trappedCount) / static_cast<double>(prevStats.rayCount);
+    if (collectStats_) {
+        if (statsPending_) {
+            RayStatsGPU prevStats = statsBuffer_.readBack();
+            if (prevStats.rayCount > 0) {
+                telemetry_.avgStepsPerRay =
+                    static_cast<double>(prevStats.totalSteps) / static_cast<double>(prevStats.rayCount);
+                telemetry_.maxStepsPerRay = prevStats.maxSteps;
+                telemetry_.trappedFraction =
+                    static_cast<double>(prevStats.trappedCount) / static_cast<double>(prevStats.rayCount);
+            }
         }
+        statsBuffer_.reset();
+        statsPending_ = true;
+    } else {
+        statsPending_ = false;
     }
-    statsBuffer_.reset();
 
     GLuint prog = shaders_.getProgram("raymarch");
     if (prog == 0) return;
 
     glUseProgram(prog);
     glBindImageTexture(0, accumTex_.handle(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32F);
-    glBindImageTexture(1, hdrOutTex_.handle(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+    glBindImageTexture(1, hdrOutTex_.handle(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glBindTextureUnit(2, skyboxTex_.handle());
     glBindTextureUnit(3, skyboxBTex_.handle());
     glBindTextureUnit(4, blackbodyLutTex_.handle());
@@ -415,7 +446,7 @@ void RenderPipeline::dispatchComputePass(const Camera& camera) {
     glDispatchCompute(groupsX, groupsY, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
                     GL_TEXTURE_FETCH_BARRIER_BIT |
-                    GL_SHADER_STORAGE_BARRIER_BIT);
+                    (collectStats_ ? GL_SHADER_STORAGE_BARRIER_BIT : 0u));
     kernelTimer_.end();
 
     telemetry_.computeKernelMs = kernelTimer_.lastElapsedMs();
@@ -455,8 +486,6 @@ void RenderPipeline::renderFrame(Camera& camera, int windowWidth, int windowHeig
     }
 
     glViewport(0, 0, windowWidth, windowHeight);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
 
     GLuint presentProg = shaders_.getProgram("present");
     if (presentProg != 0) {

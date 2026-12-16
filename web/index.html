@@ -265,8 +265,8 @@
       <div class="row">
         <label for="renderScale">Render Scale</label>
         <div class="ctrl">
-          <input id="renderScale" type="range" min="0.35" max="1.0" step="0.05" value="0.80">
-          <span class="val" id="val-renderScale">0.80x</span>
+          <input id="renderScale" type="range" min="0.35" max="1.0" step="0.05" value="0.50">
+          <span class="val" id="val-renderScale">0.50x</span>
         </div>
       </div>
 
@@ -283,7 +283,7 @@
       <div class="row">
         <label for="orbitDist">Orbit Distance</label>
         <div class="ctrl">
-          <input id="orbitDist" type="range" min="3.2" max="40.0" step="0.1" value="11.5">
+          <input id="orbitDist" type="range" min="3.2" max="120.0" step="0.1" value="11.5">
           <span class="val" id="val-orbitDist">11.5</span>
         </div>
       </div>
@@ -331,7 +331,7 @@
       <div class="row">
         <label for="bhMass">Mass M / Throat b0</label>
         <div class="ctrl">
-          <input id="bhMass" type="range" min="0.4" max="2.2" step="0.02" value="1.00">
+          <input id="bhMass" type="range" min="0.4" max="5.0" step="0.02" value="1.00">
           <span class="val" id="val-bhMass">1.00</span>
         </div>
       </div>
@@ -345,8 +345,8 @@
       <div class="row">
         <label for="maxSteps">Max Steps</label>
         <div class="ctrl">
-          <input id="maxSteps" type="range" min="48" max="420" step="8" value="200">
-          <span class="val" id="val-maxSteps">200</span>
+          <input id="maxSteps" type="range" min="48" max="1024" step="8" value="160">
+          <span class="val" id="val-maxSteps">160</span>
         </div>
       </div>
 
@@ -573,13 +573,53 @@ vec3 sampleSkybox(vec3 dir, float universeSign) {
     return skyCol;
 }
 
-// Geodesic acceleration in 3D Cartesian coordinates (y-axis is spin axis)
-vec3 geodesicAccel(vec3 x, vec3 v, float M, float a) {
+vec3 rotateAroundY(vec3 v, float phi) {
+    float c = cos(phi);
+    float s = sin(phi);
+    return vec3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
+float computeKeplerianOmega(float r, float M, float a) {
+    float sqrtM = sqrt(max(M, 1e-6));
+    float r32 = pow(max(r, 1e-4), 1.5);
+    return sqrtM / max(r32 + a * sqrtM, 1e-5);
+}
+
+float computeKeplerianRedshift(float r, float M, float a, float E_phys, float Lz_phys, float gCam) {
+    float sqrtM = sqrt(max(M, 1e-6));
+    float r32 = pow(max(r, 1e-4), 1.5);
+    float omegaK = computeKeplerianOmega(r, M, a);
+    float sqrtMOverR3 = sqrtM / max(r32, 1e-5);
+    float denomUt = sqrt(max(1.0 - 3.0 * M / r + 2.0 * a * sqrtMOverR3, 0.05));
+    float ut = (1.0 + a * sqrtMOverR3) / denomUt;
+    return gCam / (ut * max(E_phys - omegaK * Lz_phys, 0.05));
+}
+
+vec3 weakFieldAnalyticalExit(vec3 pos, vec3 vel, float M, float escapeR) {
+    float vmag = max(length(vel), 1e-6);
+    vec3 vhat = vel / vmag;
+    float u0 = dot(pos, vhat);
+    vec3 bvec = pos - u0 * vhat;
+    float b2 = dot(bvec, bvec);
+    float r0 = max(length(pos), 1e-4);
+    float r1 = max(escapeR, r0);
+    float u1 = sqrt(max(r1 * r1 - b2, 0.0));
+    vec3 dvPerp = vec3(0.0);
+    if (b2 > 1e-6) {
+        float f1 = u1 * (2.0 * r1 * r1 + b2) / (b2 * r1 * r1 * r1);
+        float f0 = u0 * (2.0 * r0 * r0 + b2) / (b2 * r0 * r0 * r0);
+        dvPerp = -M * vmag * (f1 - f0) * bvec;
+    }
+    vec3 dvPar = M * b2 * vmag * (1.0 / (r1 * r1 * r1) - 1.0 / (r0 * r0 * r0)) * vhat;
+    return normalize(vel + dvPerp + dvPar);
+}
+
+// Schwarzschild / Wormhole geodesic acceleration (y-axis is symmetry axis)
+vec3 schwarzWormholeAccel(vec3 x, vec3 v, float M) {
     float r2 = dot(x, x);
     float r = sqrt(max(r2, 1e-6));
 
     if (uMetricType == 2) {
-        // Morris-Thorne / Ellis wormhole effective potential acceleration
         float b0 = M * 2.2;
         float denom = max(r2 + b0 * b0, 1e-4);
         float h2 = dot(cross(x, v), cross(x, v));
@@ -589,55 +629,385 @@ vec3 geodesicAccel(vec3 x, vec3 v, float M, float a) {
     vec3 h = cross(x, v);
     float h2 = dot(h, h);
     float r5 = r2 * r2 * r;
-    // Exact Schwarzschild null-geodesic term: -3 M |x x v|^2 / r^5 * x
-    vec3 acc = (-3.0 * M * h2 / max(r5, 1e-6)) * x;
-
-    // Kerr frame-dragging gravitomagnetic correction (spin along +Y)
-    if (uMetricType == 1 && abs(a) > 1e-4) {
-        vec3 J = vec3(0.0, M * a, 0.0);
-        float r3 = r2 * r;
-        vec3 gravMag = (2.0 * M / max(r3 * r2, 1e-6)) * (cross(v, J) * r2 - 3.0 * dot(x, cross(v, J)) * x);
-        acc += gravMag * 1.45;
-    }
-    return acc;
+    return (-3.0 * M * h2 / max(r5, 1e-6)) * x;
 }
 
-void rk4Step(inout vec3 x, inout vec3 v, float dt, float M, float a) {
+void rk4BasicStep(inout vec3 x, inout vec3 v, float dt, float M) {
     vec3 k1x = v;
-    vec3 k1v = geodesicAccel(x, v, M, a);
+    vec3 k1v = schwarzWormholeAccel(x, v, M);
 
     vec3 k2x = v + 0.5 * dt * k1v;
-    vec3 k2v = geodesicAccel(x + 0.5 * dt * k1x, k2x, M, a);
+    vec3 k2v = schwarzWormholeAccel(x + 0.5 * dt * k1x, k2x, M);
 
     vec3 k3x = v + 0.5 * dt * k2v;
-    vec3 k3v = geodesicAccel(x + 0.5 * dt * k2x, k3x, M, a);
+    vec3 k3v = schwarzWormholeAccel(x + 0.5 * dt * k2x, k3x, M);
 
     vec3 k4x = v + dt * k3v;
-    vec3 k4v = geodesicAccel(x + dt * k3x, k4x, M, a);
+    vec3 k4v = schwarzWormholeAccel(x + dt * k3x, k4x, M);
 
     x += (dt / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
-    v = normalize(v + (dt / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v));
+    v += (dt / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
 }
 
-void cashKarpStep(inout vec3 x, inout vec3 v, inout float dt, float M, float a) {
-    vec3 x5 = x;
-    vec3 v5 = v;
-    rk4Step(x5, v5, dt, M, a);
+bool cashKarpBasicStep(inout vec3 x, inout vec3 v, inout float h, float M, float minH, float maxH) {
+    vec3 k1x = v;
+    vec3 k1v = schwarzWormholeAccel(x, v, M);
 
-    vec3 x4 = x;
-    vec3 v4 = v;
-    rk4Step(x4, v4, 0.5 * dt, M, a);
-    rk4Step(x4, v4, 0.5 * dt, M, a);
+    vec3 x2 = x + h * (0.2 * k1x);
+    vec3 k2x = v + h * (0.2 * k1v);
+    vec3 k2v = schwarzWormholeAccel(x2, k2x, M);
 
-    float err = length(x5 - x4) + 0.5 * length(v5 - v4);
-    float tol = 8e-4;
-    if (err < tol || dt <= 0.025) {
-        x = x4;
-        v = v4;
-        float scale = (err > 1e-8) ? clamp(0.9 * pow(tol / err, 0.2), 0.7, 1.35) : 1.3;
-        dt = clamp(dt * scale, 0.025, 0.65);
-    } else {
-        dt = max(0.025, dt * 0.55);
+    vec3 x3 = x + h * ((3.0 / 40.0) * k1x + (9.0 / 40.0) * k2x);
+    vec3 k3x = v + h * ((3.0 / 40.0) * k1v + (9.0 / 40.0) * k2v);
+    vec3 k3v = schwarzWormholeAccel(x3, k3x, M);
+
+    vec3 x4 = x + h * (0.3 * k1x - 0.9 * k2x + 1.2 * k3x);
+    vec3 k4x = v + h * (0.3 * k1v - 0.9 * k2v + 1.2 * k3v);
+    vec3 k4v = schwarzWormholeAccel(x4, k4x, M);
+
+    vec3 x5 = x + h * ((-11.0 / 54.0) * k1x + 2.5 * k2x - (70.0 / 27.0) * k3x + (35.0 / 27.0) * k4x);
+    vec3 k5x = v + h * ((-11.0 / 54.0) * k1v + 2.5 * k2v - (70.0 / 27.0) * k3v + (35.0 / 27.0) * k4v);
+    vec3 k5v = schwarzWormholeAccel(x5, k5x, M);
+
+    vec3 x6 = x + h * ((1631.0 / 55296.0) * k1x + (175.0 / 512.0) * k2x + (575.0 / 13824.0) * k3x
+                       + (44275.0 / 110592.0) * k4x + (253.0 / 4096.0) * k5x);
+    vec3 k6x = v + h * ((1631.0 / 55296.0) * k1v + (175.0 / 512.0) * k2v + (575.0 / 13824.0) * k3v
+                       + (44275.0 / 110592.0) * k4v + (253.0 / 4096.0) * k5v);
+    vec3 k6v = schwarzWormholeAccel(x6, k6x, M);
+
+    vec3 outX5 = x + h * ((37.0 / 378.0) * k1x + (250.0 / 621.0) * k3x + (125.0 / 594.0) * k4x + (512.0 / 1771.0) * k6x);
+    vec3 outV5 = v + h * ((37.0 / 378.0) * k1v + (250.0 / 621.0) * k3v + (125.0 / 594.0) * k4v + (512.0 / 1771.0) * k6v);
+
+    vec3 outX4 = x + h * ((2825.0 / 27648.0) * k1x + (18575.0 / 48384.0) * k3x + (13525.0 / 55296.0) * k4x
+                         + (277.0 / 14336.0) * k5x + 0.25 * k6x);
+    vec3 outV4 = v + h * ((2825.0 / 27648.0) * k1v + (18575.0 / 48384.0) * k3v + (13525.0 / 55296.0) * k4v
+                         + (277.0 / 14336.0) * k5v + 0.25 * k6v);
+
+    float posScale = max(1.0, length(outX5));
+    float velScale = max(1.0, length(outV5));
+    float err = max(length(outX5 - outX4) / posScale, length(outV5 - outV4) / velScale);
+    const float tol = 2e-4;
+    float ratio = err / tol;
+    if (ratio <= 1.0 || h <= minH) {
+        x = outX5;
+        v = outV5;
+        float factor = (ratio > 1e-10) ? (0.9 * pow(ratio, -0.2)) : 2.0;
+        h = clamp(h * clamp(factor, 0.25, 2.2), minH, maxH);
+        return true;
+    }
+    h = max(minH, h * max(0.2, 0.9 * pow(ratio, -0.25)));
+    return false;
+}
+
+// ============================================================================
+// Exact Singularity-Free S^2-Carter Kerr Metric (spin along +Y)
+// ============================================================================
+
+struct KerrConstants {
+    float M;
+    float a;
+    float E;
+    float Lz;
+    float Q;
+    float K;
+};
+
+struct KerrState {
+    float r;
+    float vr;
+    vec3  u;
+    vec3  w;
+    float phiDrag;
+};
+
+vec3 kerrStateToCartesian(float r, vec3 u, float phiDrag, float a) {
+    vec3 ur = rotateAroundY(u, phiDrag);
+    float rho = sqrt(r * r + a * a);
+    return vec3(rho * ur.x, r * ur.y, rho * ur.z);
+}
+
+vec3 kerrCartesianDir(KerrState s, KerrState d, float a) {
+    float rho = sqrt(s.r * s.r + a * a);
+    float dRho = (s.r / rho) * d.r;
+    vec3 ur = rotateAroundY(s.u, s.phiDrag);
+    vec3 wr = rotateAroundY(d.u, s.phiDrag);
+    vec3 duTrue = vec3(wr.x + d.phiDrag * ur.z, wr.y, wr.z - d.phiDrag * ur.x);
+
+    return normalize(vec3(
+        dRho * ur.x + rho * duTrue.x,
+        d.r * ur.y + s.r * duTrue.y,
+        dRho * ur.z + rho * duTrue.z
+    ));
+}
+
+void cartesianToKerr(vec3 pos, float a, out float outR, out float outMu, out float outPhi) {
+    float r2Euclid = dot(pos, pos);
+    float a2 = a * a;
+    float s = r2Euclid - a2;
+    float disc = sqrt(max(s * s + 4.0 * a2 * pos.y * pos.y, 0.0));
+    outR = sqrt(max((s + disc) * 0.5, 1e-8));
+    outMu = clamp(pos.y / outR, -1.0, 1.0);
+    outPhi = atan(-pos.z, pos.x);
+}
+
+void initKerrRay(vec3 camPos, vec3 localZamoDir, float M, float a,
+                 out KerrState outState, out KerrConstants outConst) {
+    float r0, mu0, phi0;
+    cartesianToKerr(camPos, a, r0, mu0, phi0);
+    float sinTheta = sqrt(max(1.0 - mu0 * mu0, 0.0));
+    float cosPhi = cos(phi0);
+    float sinPhi = sin(phi0);
+
+    vec3 er     = vec3(sinTheta * cosPhi, mu0, -sinTheta * sinPhi);
+    vec3 etheta = vec3(mu0 * cosPhi, -sinTheta, -mu0 * sinPhi);
+    vec3 ephi   = vec3(-sinPhi, 0.0, -cosPhi);
+
+    float nr     = dot(localZamoDir, er);
+    float ntheta = dot(localZamoDir, etheta);
+    float nphi   = dot(localZamoDir, ephi);
+
+    float r2 = r0 * r0;
+    float a2 = a * a;
+    float sin2 = max(1.0 - mu0 * mu0, 0.0);
+    float Sigma = r2 + a2 * mu0 * mu0;
+    float Delta = max(r2 - 2.0 * M * r0 + a2, 1e-6);
+    float r2a2 = r2 + a2;
+    float A = r2a2 * r2a2 - a2 * Delta * sin2;
+
+    float alpha = sqrt((Sigma * Delta) / A);
+    float omega = (2.0 * M * a * r0) / A;
+    float ePsi  = sqrt(A / Sigma) * sinTheta;
+
+    float Lz = -ePsi * nphi;
+    float E  = alpha + omega * Lz;
+    float vr0 = sqrt(Sigma * Delta) * nr;
+    float pTheta0 = -sqrt(Sigma) * ntheta;
+
+    float Q = pTheta0 * pTheta0 + mu0 * mu0 * ((A / Sigma) * nphi * nphi - a2 * E * E);
+    float K = Q + (Lz - a * E) * (Lz - a * E);
+
+    vec3 w0 = etheta * (sqrt(Sigma) * ntheta) + ephi * (sqrt(A / Sigma) * nphi);
+    outState = KerrState(r0, vr0, er, w0, 0.0);
+    outConst = KerrConstants(M, a, E, Lz, Q, K);
+}
+
+KerrState kerrRhs(KerrState s, KerrConstants c) {
+    float r2 = s.r * s.r;
+    float a2 = c.a * c.a;
+    float uy = s.u.y;
+    float Sigma = max(r2 + a2 * uy * uy, 1e-6);
+    float Delta = r2 - 2.0 * c.M * s.r + a2;
+    float deltaSafe = (Delta >= 0.0) ? max(Delta, 1e-4) : min(Delta, -1e-4);
+    float P = (r2 + a2) * c.E - c.a * c.Lz;
+
+    float dvr = (2.0 * s.r * c.E * P - (s.r - c.M) * c.K) / Sigma;
+    float w2 = dot(s.w, s.w);
+    float ae2 = a2 * c.E * c.E;
+    float coeff = -(w2 + ae2 * uy * uy);
+    vec3 dw = vec3(
+        (coeff * s.u.x) / Sigma,
+        (coeff * uy + ae2 * uy) / Sigma,
+        (coeff * s.u.z) / Sigma
+    );
+    float dPhiDrag = -(2.0 * c.M * c.a * s.r * c.E - a2 * c.Lz) / (deltaSafe * Sigma);
+    return KerrState(s.vr / Sigma, dvr, s.w / Sigma, dw, dPhiDrag);
+}
+
+KerrState addKerrScaled(KerrState a, KerrState b, float s) {
+    return KerrState(a.r + b.r * s, a.vr + b.vr * s, a.u + b.u * s, a.w + b.w * s, a.phiDrag + b.phiDrag * s);
+}
+
+void reprojectKerrSphere(inout KerrState s) {
+    s.u = normalize(s.u);
+    s.w = s.w - s.u * dot(s.u, s.w);
+}
+
+void rk4KerrStep(inout KerrState s, KerrConstants c, float h) {
+    KerrState k1 = kerrRhs(s, c);
+    KerrState k2 = kerrRhs(addKerrScaled(s, k1, 0.5 * h), c);
+    KerrState k3 = kerrRhs(addKerrScaled(s, k2, 0.5 * h), c);
+    KerrState k4 = kerrRhs(addKerrScaled(s, k3, h), c);
+
+    s.r       += (h / 6.0) * (k1.r + 2.0 * k2.r + 2.0 * k3.r + k4.r);
+    s.vr      += (h / 6.0) * (k1.vr + 2.0 * k2.vr + 2.0 * k3.vr + k4.vr);
+    s.u       += (h / 6.0) * (k1.u + 2.0 * k2.u + 2.0 * k3.u + k4.u);
+    s.w       += (h / 6.0) * (k1.w + 2.0 * k2.w + 2.0 * k3.w + k4.w);
+    s.phiDrag += (h / 6.0) * (k1.phiDrag + 2.0 * k2.phiDrag + 2.0 * k3.phiDrag + k4.phiDrag);
+    reprojectKerrSphere(s);
+}
+
+bool cashKarpKerrStep(inout KerrState s, KerrConstants c, inout float h, float minH, float maxH) {
+    KerrState k1 = kerrRhs(s, c);
+    KerrState k2 = kerrRhs(addKerrScaled(s, k1, 0.2 * h), c);
+
+    KerrState s3 = KerrState(
+        s.r + h * ((3.0 / 40.0) * k1.r + (9.0 / 40.0) * k2.r),
+        s.vr + h * ((3.0 / 40.0) * k1.vr + (9.0 / 40.0) * k2.vr),
+        s.u + h * ((3.0 / 40.0) * k1.u + (9.0 / 40.0) * k2.u),
+        s.w + h * ((3.0 / 40.0) * k1.w + (9.0 / 40.0) * k2.w),
+        s.phiDrag + h * ((3.0 / 40.0) * k1.phiDrag + (9.0 / 40.0) * k2.phiDrag)
+    );
+    KerrState k3 = kerrRhs(s3, c);
+
+    KerrState s4 = KerrState(
+        s.r + h * (0.3 * k1.r - 0.9 * k2.r + 1.2 * k3.r),
+        s.vr + h * (0.3 * k1.vr - 0.9 * k2.vr + 1.2 * k3.vr),
+        s.u + h * (0.3 * k1.u - 0.9 * k2.u + 1.2 * k3.u),
+        s.w + h * (0.3 * k1.w - 0.9 * k2.w + 1.2 * k3.w),
+        s.phiDrag + h * (0.3 * k1.phiDrag - 0.9 * k2.phiDrag + 1.2 * k3.phiDrag)
+    );
+    KerrState k4 = kerrRhs(s4, c);
+
+    KerrState s5 = KerrState(
+        s.r + h * ((-11.0 / 54.0) * k1.r + 2.5 * k2.r - (70.0 / 27.0) * k3.r + (35.0 / 27.0) * k4.r),
+        s.vr + h * ((-11.0 / 54.0) * k1.vr + 2.5 * k2.vr - (70.0 / 27.0) * k3.vr + (35.0 / 27.0) * k4.vr),
+        s.u + h * ((-11.0 / 54.0) * k1.u + 2.5 * k2.u - (70.0 / 27.0) * k3.u + (35.0 / 27.0) * k4.u),
+        s.w + h * ((-11.0 / 54.0) * k1.w + 2.5 * k2.w - (70.0 / 27.0) * k3.w + (35.0 / 27.0) * k4.w),
+        s.phiDrag + h * ((-11.0 / 54.0) * k1.phiDrag + 2.5 * k2.phiDrag - (70.0 / 27.0) * k3.phiDrag + (35.0 / 27.0) * k4.phiDrag)
+    );
+    KerrState k5 = kerrRhs(s5, c);
+
+    KerrState s6 = KerrState(
+        s.r + h * ((1631.0 / 55296.0) * k1.r + (175.0 / 512.0) * k2.r + (575.0 / 13824.0) * k3.r
+                   + (44275.0 / 110592.0) * k4.r + (253.0 / 4096.0) * k5.r),
+        s.vr + h * ((1631.0 / 55296.0) * k1.vr + (175.0 / 512.0) * k2.vr + (575.0 / 13824.0) * k3.vr
+                    + (44275.0 / 110592.0) * k4.vr + (253.0 / 4096.0) * k5.vr),
+        s.u + h * ((1631.0 / 55296.0) * k1.u + (175.0 / 512.0) * k2.u + (575.0 / 13824.0) * k3.u
+                   + (44275.0 / 110592.0) * k4.u + (253.0 / 4096.0) * k5.u),
+        s.w + h * ((1631.0 / 55296.0) * k1.w + (175.0 / 512.0) * k2.w + (575.0 / 13824.0) * k3.w
+                   + (44275.0 / 110592.0) * k4.w + (253.0 / 4096.0) * k5.w),
+        s.phiDrag + h * ((1631.0 / 55296.0) * k1.phiDrag + (175.0 / 512.0) * k2.phiDrag + (575.0 / 13824.0) * k3.phiDrag
+                         + (44275.0 / 110592.0) * k4.phiDrag + (253.0 / 4096.0) * k5.phiDrag)
+    );
+    KerrState k6 = kerrRhs(s6, c);
+
+    KerrState out5 = KerrState(
+        s.r + h * ((37.0 / 378.0) * k1.r + (250.0 / 621.0) * k3.r + (125.0 / 594.0) * k4.r + (512.0 / 1771.0) * k6.r),
+        s.vr + h * ((37.0 / 378.0) * k1.vr + (250.0 / 621.0) * k3.vr + (125.0 / 594.0) * k4.vr + (512.0 / 1771.0) * k6.vr),
+        s.u + h * ((37.0 / 378.0) * k1.u + (250.0 / 621.0) * k3.u + (125.0 / 594.0) * k4.u + (512.0 / 1771.0) * k6.u),
+        s.w + h * ((37.0 / 378.0) * k1.w + (250.0 / 621.0) * k3.w + (125.0 / 594.0) * k4.w + (512.0 / 1771.0) * k6.w),
+        s.phiDrag + h * ((37.0 / 378.0) * k1.phiDrag + (250.0 / 621.0) * k3.phiDrag + (125.0 / 594.0) * k4.phiDrag + (512.0 / 1771.0) * k6.phiDrag)
+    );
+    KerrState y4 = KerrState(
+        s.r + h * ((2825.0 / 27648.0) * k1.r + (18575.0 / 48384.0) * k3.r + (13525.0 / 55296.0) * k4.r
+                   + (277.0 / 14336.0) * k5.r + 0.25 * k6.r),
+        s.vr + h * ((2825.0 / 27648.0) * k1.vr + (18575.0 / 48384.0) * k3.vr + (13525.0 / 55296.0) * k4.vr
+                    + (277.0 / 14336.0) * k5.vr + 0.25 * k6.vr),
+        s.u + h * ((2825.0 / 27648.0) * k1.u + (18575.0 / 48384.0) * k3.u + (13525.0 / 55296.0) * k4.u
+                   + (277.0 / 14336.0) * k5.u + 0.25 * k6.u),
+        s.w + h * ((2825.0 / 27648.0) * k1.w + (18575.0 / 48384.0) * k3.w + (13525.0 / 55296.0) * k4.w
+                   + (277.0 / 14336.0) * k5.w + 0.25 * k6.w),
+        s.phiDrag + h * ((2825.0 / 27648.0) * k1.phiDrag + (18575.0 / 48384.0) * k3.phiDrag + (13525.0 / 55296.0) * k4.phiDrag
+                         + (277.0 / 14336.0) * k5.phiDrag + 0.25 * k6.phiDrag)
+    );
+
+    float dr = abs(out5.r - y4.r) / max(1.0, abs(out5.r));
+    float dvr = abs(out5.vr - y4.vr) / max(1.0, abs(out5.vr));
+    float du = length(out5.u - y4.u);
+    float dw = length(out5.w - y4.w) / max(1.0, length(out5.w));
+    float dphi = abs(out5.phiDrag - y4.phiDrag);
+    float err = max(max(dr, dvr), max(du, max(dw, dphi)));
+    const float tol = 2e-4;
+    float ratio = err / tol;
+    if (ratio <= 1.0 || h <= minH) {
+        reprojectKerrSphere(out5);
+        s = out5;
+        float factor = (ratio > 1e-10) ? (0.9 * pow(ratio, -0.2)) : 2.0;
+        h = clamp(h * clamp(factor, 0.25, 2.2), minH, maxH);
+        return true;
+    }
+    h = max(minH, h * max(0.2, 0.9 * pow(ratio, -0.25)));
+    return false;
+}
+
+float evalDualPhaseDiskNoise(vec3 p, float rho, float M, float a, float freqScale, float spiralTwist) {
+    float omega = computeKeplerianOmega(max(rho, 0.5 * M), M, a);
+    float cycle = 16.0 * M;
+    float tGeom = uTime * M;
+    float phase = tGeom / max(cycle, 1e-3);
+    float u0 = fract(phase);
+    float u1 = fract(phase + 0.5);
+    float tri1 = 1.0 - abs(2.0 * u1 - 1.0);
+    float w1 = tri1 * tri1 * (3.0 - 2.0 * tri1);
+    float w0 = 1.0 - w1;
+    float delta0 = omega * (u0 - 0.5) * cycle;
+    float delta1 = omega * (u1 - 0.5) * cycle;
+
+    float twist = spiralTwist / max(rho / max(M, 1e-4), 0.5);
+    vec3 p1 = rotateAroundY(p, -delta1 - twist);
+    float n1 = fbm(p1 * freqScale);
+    if (w1 >= 0.9999) return n1;
+
+    vec3 p0 = rotateAroundY(p, -delta0 - twist + 1.941611);
+    float n0 = fbm(p0 * freqScale);
+    float normGain = inversesqrt(max(w0 * w0 + w1 * w1, 0.25));
+    return clamp(0.5 + (mix(n0, n1, w1) - 0.5) * normGain, 0.0, 1.0);
+}
+
+void shadePlanarHit(vec3 hit, float rho, float rInner, float rOuter, float M, float a,
+                    float ePhys, float lzPhys, float gCam,
+                    inout vec3 accumColor, inout float transmittance, inout float gDiagnostic) {
+    if (rho < rInner || rho > rOuter) return;
+    float tNorm = (rho - rInner) / max(rOuter - rInner, 1e-4);
+    float radialProfile = pow(max(1.0 - tNorm, 0.0), 1.45) * smoothstep(rInner, rInner + 0.55 * M, rho);
+
+    float turb = (uVolumetricDisk == 1)
+        ? (0.45 + 0.95 * evalDualPhaseDiskNoise(vec3(hit.x, 0.0, hit.z), rho, M, a, 1.15 / max(M, 1.0), 4.5))
+        : 1.0;
+
+    float gFactor = computeKeplerianRedshift(rho, M, a, ePhys, lzPhys, gCam);
+    gFactor = clamp(gFactor, 0.15, 3.0);
+    gDiagnostic = gFactor;
+
+    float beaming = (uBeamingEnabled == 1) ? pow(gFactor, 3.6) : 1.0;
+    float tempK = uDiskTemp * pow(rInner / max(rho, rInner), 0.65) * mix(1.0, gFactor, 0.45);
+    vec3 emitCol = blackbodyRGB(tempK) * radialProfile * turb * beaming * uDiskDensity * 2.35;
+
+    float alpha = clamp(radialProfile * turb * uDiskDensity * 0.58, 0.0, 0.94);
+    accumColor += transmittance * emitCol * alpha;
+    transmittance *= (1.0 - alpha);
+}
+
+void shadeVolumetricSegment(vec3 xPrev, vec3 xEnd, float rInner, float rOuter, float M, float a,
+                            float ePhys, float lzPhys, float gCam,
+                            inout vec3 accumColor, inout float transmittance, inout float gDiagnostic) {
+    float segLen = length(xEnd - xPrev);
+    if (segLen <= 1e-6 || transmittance <= 0.02) return;
+
+    float maxVert = 2.2 * (0.24 * M + 0.06 * rOuter * 1.05);
+    if (min(xPrev.y, xEnd.y) > maxVert || max(xPrev.y, xEnd.y) < -maxVert) return;
+
+    int nSub = clamp(int(ceil(segLen / 0.28)), 1, 8);
+    float subDs = segLen / float(nSub);
+    float scaleM = max(M, 1.0);
+    float pxJitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+
+    for (int s = 0; s < nSub; ++s) {
+        if (transmittance <= 0.02) break;
+        float t = (float(s) + mix(0.15, 0.85, pxJitter)) / float(nSub);
+        vec3 x = mix(xPrev, xEnd, t);
+
+        float rho = length(x.xz);
+        float diskH = 0.24 * M + 0.06 * rho;
+        if (rho < rInner * 0.92 || rho > rOuter * 1.05 || abs(x.y) >= diskH * 2.2) continue;
+
+        float hMask = exp(-(x.y * x.y) / max(2.0 * diskH * diskH * 0.4, 1e-4));
+        float rMask = smoothstep(rInner * 0.92, rInner + 0.6 * M, rho) *
+                      (1.0 - smoothstep(rOuter * 0.65, rOuter * 1.05, rho));
+
+        float volNoise = evalDualPhaseDiskNoise(vec3(x.x * 1.1 / scaleM, x.y * 3.5 / scaleM, x.z * 1.1 / scaleM),
+                                                rho, M, a, 1.0, 3.0);
+        float dens = hMask * rMask * pow(volNoise, 1.4) * uDiskDensity * 0.9;
+        if (dens <= 0.004) continue;
+
+        float gFactor = clamp(computeKeplerianRedshift(max(rho, rInner * 0.6), M, a, ePhys, lzPhys, gCam), 0.18, 2.5);
+        gDiagnostic = gFactor;
+        float beaming = (uBeamingEnabled == 1) ? pow(gFactor, 3.2) : 1.0;
+        float tempK = uDiskTemp * 0.92 * pow(rInner / max(rho, rInner), 0.6);
+        vec3 volEmit = blackbodyRGB(tempK) * dens * beaming * 1.45;
+        float stepTrans = exp(-dens * subDs * 0.7);
+        accumColor += transmittance * volEmit * (1.0 - stepTrans);
+        transmittance *= stepTrans;
     }
 }
 
@@ -651,9 +1021,9 @@ void main() {
         + ndc.y * uTanHalfFov * uCamUp
     );
 
-    // Moving observer relativistic aberration
+    // Moving observer relativistic aberration & Doppler shift
     float beta = clamp(uObserverBeta, -0.95, 0.95);
-    float aberrationBoost = 1.0;
+    float gCam = 1.0;
     if (abs(beta) > 1e-4) {
         float gamma = inversesqrt(1.0 - beta * beta);
         vec3 velDir = uCamForward;
@@ -661,132 +1031,220 @@ void main() {
         float denom = 1.0 - beta * cosTheta;
         vec3 perp = rayDirLocal - cosTheta * velDir;
         rayDirLocal = normalize(((cosTheta - beta) * velDir + perp / gamma) / max(denom, 1e-4));
-        float dopplerObs = 1.0 / (gamma * max(denom, 1e-4));
-        aberrationBoost = pow(clamp(dopplerObs, 0.2, 4.5), 2.5);
+        gCam = 1.0 / (gamma * max(denom, 1e-4));
     }
 
-    if (uDebugView == 1) {
-        fragColor = vec4(rayDirLocal * 0.5 + 0.5, 1.0);
-        return;
-    }
-
-    float M = uMass;
-    float a = clamp(uSpin, -0.99, 0.99) * M;
-    // Kerr horizon radius r+ = M + sqrt(M^2 - a^2)
-    float rHorizon = (uMetricType == 0)
-        ? (2.0 * M)
-        : (uMetricType == 1 ? (M + sqrt(max(M * M - a * a, 0.02 * M * M))) : 0.0);
-    float rTrap = rHorizon * 1.03;
-
-    // ISCO & outer disk bounds
+    float M = max(uMass, 1e-4);
+    float scaleM = max(M, 1.0);
+    float a = clamp(uSpin, -0.995, 0.995) * M;
+    float rOuter = 11.5 * M;
     float rInner = (uMetricType == 1)
         ? mix(6.0 * M, 1.45 * M, max(0.0, uSpin))
-        : 3.0 * M;
-    rInner = max(rInner, rHorizon * 1.18);
-    float rOuter = 11.5 * M;
+        : 6.0 * M;
 
-    vec3 x = uCamPos;
-    vec3 v = rayDirLocal;
-    float dt = 0.14;
-    float escapeR = max(length(uCamPos) + 18.0, 38.0);
+    float leapR = max(22.0 * M, rOuter + 2.0 * scaleM);
+    float escapeR = max(max(length(uCamPos) + 5.0 * scaleM, leapR + 8.0 * scaleM), 60.0 * M);
 
+    float fixedDt = 0.14 * scaleM;
+    float minH = 0.015 * scaleM;
+    float maxH = 1.6 * scaleM;
+
+    vec3 finalDir = rayDirLocal;
+    vec3 xEnd = uCamPos;
     vec3 accumColor = vec3(0.0);
     float transmittance = 1.0;
-    float gDiagnostic = 1.0;
+    float gDiagnostic = gCam;
     bool trapped = false;
     int stepsTaken = 0;
 
-    for (int i = 0; i < 420; ++i) {
-        if (i >= uMaxSteps) break;
-        stepsTaken = i + 1;
+    if (uMetricType == 1) {
+        // Exact Singularity-Free S^2-Carter Kerr Metric + Weak-field Analytical Exit
+        float rPlus = M + sqrt(max(M * M - a * a, 0.0));
+        float rTrap = rPlus * (1.0005 + 0.004 * abs(a) / M);
+        rInner = max(rInner, rPlus * 1.15);
 
-        vec3 xPrev = x;
-        float r = length(x);
+        KerrState s;
+        KerrConstants c;
+        initKerrRay(uCamPos, rayDirLocal, M, a, s, c);
 
-        if (uMetricType != 2 && r <= rTrap) {
+        if (s.r <= rTrap) {
             trapped = true;
-            break;
-        }
-        if (r > escapeR && dot(x, v) > 0.0) {
-            break;
-        }
-
-        // Adaptive macro-stepping far from the compact object
-        float stepDt = dt * clamp(r / (3.2 * M), 0.35, 3.2);
-        if (uIntegratorType == 0) {
-            rk4Step(x, v, stepDt, M, a);
+            gDiagnostic = 0.0;
         } else {
-            float adaptDt = stepDt;
-            cashKarpStep(x, v, adaptDt, M, a);
-            dt = clamp(adaptDt / clamp(r / (3.2 * M), 0.35, 3.2), 0.03, 0.35);
-        }
+            float h = clamp(0.10 * (s.r / M), minH, maxH);
+            vec3 curPos = kerrStateToCartesian(s.r, s.u, s.phiDrag, a);
 
-        // Accretion disk sampling
-        if (uDiskEnabled == 1 && uMetricType != 2) {
-            // 1) Planar equatorial crossing contribution for crisp inner photon/disk ring
-            if ((xPrev.y > 0.0 && x.y <= 0.0) || (xPrev.y < 0.0 && x.y >= 0.0)) {
-                float frac = abs(xPrev.y) / max(abs(xPrev.y - x.y), 1e-6);
-                vec3 hit = mix(xPrev, x, frac);
-                float rho = length(hit.xz);
-                if (rho >= rInner && rho <= rOuter) {
-                    float tNorm = (rho - rInner) / max(rOuter - rInner, 1e-4);
-                    float radialProfile = pow(max(1.0 - tNorm, 0.0), 1.45) * smoothstep(rInner, rInner + 0.55 * M, rho);
+            for (int i = 0; i < 1024; ++i) {
+                if (i >= uMaxSteps) break;
 
-                    // Keplerian azimuthal shear turbulence
-                    float angle = atan(hit.z, hit.x);
-                    float omega = sqrt(M / max(rho * rho * rho, 1e-4));
-                    float shearAngle = angle + uTime * omega * 1.8 + 4.5 / max(rho, 0.5);
-                    vec3 sampleP = vec3(rho * cos(shearAngle), 0.0, rho * sin(shearAngle)) * 1.15;
-                    float turb = (uVolumetricDisk == 1) ? (0.45 + 0.95 * fbm(sampleP)) : 1.0;
-
-                    // Relativistic Doppler + gravitational redshift g-factor
-                    vec3 tangentVel = normalize(vec3(-hit.z, 0.0, hit.x));
-                    float vOrb = clamp(sqrt(M / max(rho - 2.0 * M * (1.0 - 0.5 * uSpin), 0.35 * M)), 0.0, 0.72);
-                    float gammaOrb = inversesqrt(1.0 - vOrb * vOrb);
-                    float gravRedshift = sqrt(max(1.0 - (2.0 * M) / max(rho, 2.05 * M), 0.06));
-                    float doppler = 1.0 / (gammaOrb * (1.0 - vOrb * dot(tangentVel, -v)));
-                    float gFactor = clamp(gravRedshift * doppler, 0.18, 2.4);
-                    gDiagnostic = gFactor;
-
-                    float beaming = (uBeamingEnabled == 1) ? pow(gFactor, 3.6) : 1.0;
-                    float tempK = uDiskTemp * pow(rInner / max(rho, rInner), 0.65) * mix(1.0, gFactor, 0.45);
-                    vec3 emitCol = blackbodyRGB(tempK) * radialProfile * turb * beaming * uDiskDensity * 2.35;
-
-                    float alpha = clamp(radialProfile * turb * uDiskDensity * 0.58, 0.0, 0.94);
-                    accumColor += transmittance * emitCol * alpha;
-                    transmittance *= (1.0 - alpha);
-                    if (transmittance < 0.02) break;
+                if (s.r <= rTrap) {
+                    trapped = true;
+                    break;
                 }
-            }
+                if (s.r >= escapeR && s.vr > 0.0) {
+                    KerrState d = kerrRhs(s, c);
+                    finalDir = kerrCartesianDir(s, d, a);
+                    xEnd = curPos;
+                    break;
+                }
+                if (s.r >= leapR && s.vr > 0.0) {
+                    KerrState d = kerrRhs(s, c);
+                    vec3 vOut = kerrCartesianDir(s, d, a);
+                    if (dot(curPos, vOut) >= 0.35 * max(length(curPos), 1e-4)) {
+                        finalDir = weakFieldAnalyticalExit(curPos, vOut, M, escapeR);
+                        xEnd = curPos;
+                        break;
+                    }
+                }
 
-            // 2) Volumetric glowing corona / thick disk layer
-            if (uVolumetricDisk == 1) {
-                float rho = length(x.xz);
-                float diskH = 0.24 * M + 0.06 * rho;
-                if (rho >= rInner * 0.92 && rho <= rOuter * 1.05 && abs(x.y) < diskH * 2.2) {
-                    float hMask = exp(- (x.y * x.y) / max(2.0 * diskH * diskH * 0.4, 1e-4));
-                    float rMask = smoothstep(rInner * 0.92, rInner + 0.6 * M, rho) * (1.0 - smoothstep(rOuter * 0.65, rOuter * 1.05, rho));
-                    float ds = length(x - xPrev);
+                float prevR = s.r;
+                vec3 prevU = s.u;
+                float prevPhiDrag = s.phiDrag;
+                vec3 prevPos = curPos;
 
-                    float angle = atan(x.z, x.x) + uTime * 0.35 / max(pow(rho, 1.2), 0.5) + 3.0 / max(rho, 0.5);
-                    float volNoise = fbm(vec3(rho * 1.1 * cos(angle), x.y * 3.5, rho * 1.1 * sin(angle)));
-                    float dens = hMask * rMask * pow(volNoise, 1.4) * uDiskDensity * 0.9;
+                if (uIntegratorType == 0) {
+                    float stepDt = fixedDt * clamp(s.r / (3.2 * M), 0.35, 3.2);
+                    rk4KerrStep(s, c, stepDt);
+                } else {
+                    float stepMax = (s.r > leapR) ? clamp(0.45 * (s.r - leapR) + maxH, maxH, 6.0 * scaleM) : maxH;
+                    if (uDiskEnabled == 1 && abs(s.u.y) < 0.25 && s.r < rOuter * 1.15) {
+                        h = min(h, 0.45 * scaleM);
+                    }
+                    h = min(h, stepMax);
+                    for (int attempt = 0; attempt < 5; ++attempt) {
+                        if (cashKarpKerrStep(s, c, h, minH, stepMax)) break;
+                    }
+                }
 
-                    if (dens > 0.004) {
-                        vec3 tangentVel = normalize(vec3(-x.z, 0.0, x.x));
-                        float vOrb = clamp(sqrt(M / max(rho, 1.6 * M)), 0.0, 0.68);
-                        float gFactor = clamp(sqrt(max(1.0 - 2.0 * M / max(rho, 2.05 * M), 0.08)) / (1.0 - vOrb * dot(tangentVel, -v)), 0.2, 2.2);
-                        float beaming = (uBeamingEnabled == 1) ? pow(gFactor, 3.2) : 1.0;
-                        float tempK = uDiskTemp * 0.92 * pow(rInner / max(rho, rInner), 0.6);
-                        vec3 volEmit = blackbodyRGB(tempK) * dens * beaming * 1.45;
-                        float stepTrans = exp(-dens * ds * 0.7);
-                        accumColor += transmittance * volEmit * (1.0 - stepTrans);
-                        transmittance *= stepTrans;
+                stepsTaken = i + 1;
+                curPos = kerrStateToCartesian(s.r, s.u, s.phiDrag, a);
+                xEnd = curPos;
+
+                if (uDiskEnabled == 1) {
+                    if (uVolumetricDisk == 1) {
+                        shadeVolumetricSegment(prevPos, curPos, rInner, rOuter, M, a, c.E, c.Lz, gCam,
+                                               accumColor, transmittance, gDiagnostic);
+                        if (transmittance < 0.02) break;
+                    } else if ((prevU.y > 0.0 && s.u.y <= 0.0) || (prevU.y < 0.0 && s.u.y >= 0.0)) {
+                        float denom = abs(prevU.y - s.u.y);
+                        float frac = clamp((denom > 1e-8) ? (abs(prevU.y) / denom) : 0.5, 0.0, 1.0);
+                        float rHit = mix(prevR, s.r, frac);
+                        vec3 uHit = normalize(mix(prevU, s.u, frac));
+                        uHit.y = 0.0;
+                        uHit = normalize(uHit);
+                        float phiHit = mix(prevPhiDrag, s.phiDrag, frac);
+                        vec3 hit = kerrStateToCartesian(rHit, uHit, phiHit, a);
+                        shadePlanarHit(hit, rHit, rInner, rOuter, M, a, c.E, c.Lz, gCam,
+                                       accumColor, transmittance, gDiagnostic);
                         if (transmittance < 0.02) break;
                     }
                 }
             }
+            if (!trapped && stepsTaken >= uMaxSteps) {
+                KerrState d = kerrRhs(s, c);
+                finalDir = kerrCartesianDir(s, d, a);
+            }
         }
+    } else {
+        // Schwarzschild (with Weak-Field Leapfrog + Analytical Exit) or Wormhole
+        float rs = 2.0 * M;
+        float r0 = max(length(uCamPos), 1e-4);
+        vec3 pos = uCamPos;
+        vec3 vel = rayDirLocal;
+        float ePhys = 1.0;
+
+        if (uMetricType == 0) {
+            if (r0 <= rs * 1.0005) {
+                trapped = true;
+                gDiagnostic = 0.0;
+            } else {
+                vec3 er = pos / r0;
+                float nPar = dot(rayDirLocal, er);
+                vec3 vPar = er * nPar;
+                vec3 vPerp = rayDirLocal - vPar;
+                ePhys = sqrt(max(1.0 - rs / r0, 0.0));
+                vel = vPar * ePhys + vPerp;
+            }
+        }
+
+        if (!trapped) {
+            // Weak-field inward Leapfrog (Schwarzschild)
+            if (uMetricType == 0 && r0 > leapR && dot(pos, vel) < 0.0) {
+                vec3 acc = schwarzWormholeAccel(pos, vel, M);
+                for (int k = 0; k < 64 && stepsTaken < uMaxSteps; ++k) {
+                    float rCur = length(pos);
+                    if (rCur <= leapR || dot(pos, vel) >= 0.0) break;
+                    float vmag = max(length(vel), 1e-6);
+                    vec3 vHat = vel / vmag;
+                    float hLeap = clamp(0.45 * (rCur - leapR), 0.35 * scaleM, 2.5 * scaleM);
+                    float maxSafe = max(0.35 * scaleM, (rCur - leapR) / max(-dot(pos / rCur, vHat), 0.25));
+                    hLeap = min(hLeap, maxSafe);
+                    vec3 halfVel = vel + acc * (0.5 * hLeap);
+                    vec3 nextPos = pos + halfVel * hLeap;
+                    if (length(nextPos) < leapR * 0.96) break;
+                    pos = nextPos;
+                    acc = schwarzWormholeAccel(pos, halfVel, M);
+                    vel = halfVel + acc * (0.5 * hLeap);
+                    ++stepsTaken;
+                }
+            }
+
+            float h = clamp(0.10 * (length(pos) / M), minH, maxH);
+            for (int i = stepsTaken; i < 1024; ++i) {
+                if (i >= uMaxSteps) break;
+                vec3 xPrev = pos;
+                float r = length(pos);
+
+                if (uMetricType == 0 && r <= rs * 1.0005) {
+                    trapped = true;
+                    break;
+                }
+                if (r >= escapeR && dot(pos, vel) > 0.0) {
+                    break;
+                }
+                if (uMetricType == 0 && r >= leapR && dot(pos, normalize(vel)) >= 0.35 * r) {
+                    vel = weakFieldAnalyticalExit(pos, vel, M, escapeR);
+                    break;
+                }
+
+                if (uIntegratorType == 0) {
+                    float stepDt = fixedDt * clamp(r / (3.2 * M), 0.35, 3.2);
+                    rk4BasicStep(pos, vel, stepDt, M);
+                } else {
+                    if (uMetricType == 0 && uDiskEnabled == 1 && abs(pos.y) < 1.5 * scaleM && r < rOuter * 1.15) {
+                        h = min(h, 0.45 * scaleM);
+                    }
+                    for (int attempt = 0; attempt < 4; ++attempt) {
+                        if (cashKarpBasicStep(pos, vel, h, M, minH, maxH)) break;
+                    }
+                }
+                stepsTaken = i + 1;
+
+                if (uDiskEnabled == 1 && uMetricType == 0) {
+                    if (uVolumetricDisk == 1) {
+                        float lzPhys = 0.5 * (xPrev.x + pos.x) * vel.z - 0.5 * (xPrev.z + pos.z) * vel.x;
+                        shadeVolumetricSegment(xPrev, pos, rInner, rOuter, M, 0.0, ePhys, lzPhys, gCam,
+                                               accumColor, transmittance, gDiagnostic);
+                        if (transmittance < 0.02) break;
+                    } else if ((xPrev.y > 0.0 && pos.y <= 0.0) || (xPrev.y < 0.0 && pos.y >= 0.0)) {
+                        float frac = abs(xPrev.y) / max(abs(xPrev.y - pos.y), 1e-6);
+                        vec3 hit = mix(xPrev, pos, clamp(frac, 0.0, 1.0));
+                        float rho = length(hit.xz);
+                        float lzPhys = hit.x * vel.z - hit.z * vel.x;
+                        shadePlanarHit(hit, rho, rInner, rOuter, M, 0.0, ePhys, lzPhys, gCam,
+                                       accumColor, transmittance, gDiagnostic);
+                        if (transmittance < 0.02) break;
+                    }
+                }
+            }
+            finalDir = normalize(vel);
+            xEnd = pos;
+        }
+    }
+
+    if (uDebugView == 1) {
+        fragColor = vec4(normalize(finalDir) * 0.5 + 0.5, 1.0);
+        return;
     }
 
     if (uDebugView == 2) {
@@ -812,11 +1270,14 @@ void main() {
 
     vec3 bg = vec3(0.0);
     if (!trapped) {
-        float universeSign = (uMetricType == 2 && dot(x, uCamPos) < 0.0) ? -1.0 : 1.0;
-        bg = sampleSkybox(v, universeSign);
+        float universeSign = (uMetricType == 2 && dot(xEnd, uCamPos) < 0.0) ? -1.0 : 1.0;
+        bg = sampleSkybox(finalDir, universeSign);
+        if (uBeamingEnabled == 1) {
+            bg *= clamp(pow(gCam, 4.0), 0.02, 40.0);
+        }
     }
 
-    vec3 finalHdr = (accumColor + transmittance * bg) * aberrationBoost;
+    vec3 finalHdr = accumColor + transmittance * bg;
     fragColor = vec4(max(finalHdr, vec3(0.0)), 1.0);
 }`;
 
@@ -975,10 +1436,10 @@ void main() {
     const reqBackend = (urlParams.get("backend") || "").toLowerCase();
     const wantCuda = reqBackend === "cuda" || urlParams.get("cuda") === "1";
 
-    // Camera state: angled slightly above equatorial plane so black hole shadow & beamed disk dominate frame
+    // Non-CUDA (WebGL2) defaults to Fast (0.50x); CUDA defaults to Ultra (1.00x)
     const state = {
       backend: wantCuda ? "cuda" : "webgl2",
-      renderScale: 0.80,
+      renderScale: wantCuda ? 1.00 : 0.50,
       camMode: 0, // 0: Orbit, 1: Free-Flight
       orbitYaw: 0.22,
       orbitPitch: 0.16,
@@ -990,7 +1451,7 @@ void main() {
       integratorType: 1,
       bhMass: 1.0,
       kerrSpin: 0.94,
-      maxSteps: 200,
+      maxSteps: wantCuda ? 320 : 160,
       diskEnabled: true,
       volumetricDisk: true,
       beamingEnabled: true,
@@ -1099,15 +1560,23 @@ void main() {
     document.getElementById("beamingEnabled").addEventListener("change", e => { state.beamingEnabled = e.target.checked; });
     document.getElementById("bloomEnabled").addEventListener("change", e => { state.bloomEnabled = e.target.checked; });
 
-    document.getElementById("preset-fast").addEventListener("click", () => {
-      state.renderScale = 0.50; state.maxSteps = 128; syncScale(); syncSteps();
-    });
-    document.getElementById("preset-bal").addEventListener("click", () => {
-      state.renderScale = 0.75; state.maxSteps = 200; syncScale(); syncSteps();
-    });
-    document.getElementById("preset-hq").addEventListener("click", () => {
-      state.renderScale = 1.00; state.maxSteps = 320; syncScale(); syncSteps();
-    });
+    function applyPerfPreset(mode) {
+      if (mode === "hq") {
+        state.renderScale = 1.00; state.maxSteps = 320;
+      } else if (mode === "bal") {
+        state.renderScale = 0.75; state.maxSteps = 220;
+      } else {
+        state.renderScale = 0.50; state.maxSteps = 160;
+      }
+      syncScale();
+      syncSteps();
+    }
+    syncScale();
+    syncSteps();
+
+    document.getElementById("preset-fast").addEventListener("click", () => applyPerfPreset("fast"));
+    document.getElementById("preset-bal").addEventListener("click", () => applyPerfPreset("bal"));
+    document.getElementById("preset-hq").addEventListener("click", () => applyPerfPreset("hq"));
 
     document.getElementById("btn-reset-cam").addEventListener("click", () => {
       state.orbitYaw = 0.22;
@@ -1153,7 +1622,7 @@ void main() {
     });
     canvas.addEventListener("wheel", e => {
       e.preventDefault();
-      state.orbitDist = Math.max(3.2, Math.min(40.0, state.orbitDist * (1.0 + e.deltaY * 0.001)));
+      state.orbitDist = Math.max(3.2, Math.min(120.0, state.orbitDist * (1.0 + e.deltaY * 0.001)));
       syncDist();
     }, { passive: false });
 
@@ -1174,7 +1643,7 @@ void main() {
       const { forward, right, up } = getCameraBasis();
       if (state.camMode === 0) {
         if (keys.has("w")) { state.orbitDist = Math.max(3.2, state.orbitDist - speed); syncDist(); }
-        if (keys.has("s")) { state.orbitDist = Math.min(40.0, state.orbitDist + speed); syncDist(); }
+        if (keys.has("s")) { state.orbitDist = Math.min(120.0, state.orbitDist + speed); syncDist(); }
         if (keys.has("a")) state.orbitYaw -= 1.2 * dt;
         if (keys.has("d")) state.orbitYaw += 1.2 * dt;
         if (keys.has("e")) state.orbitPitch = Math.min(1.45, state.orbitPitch + 1.0 * dt);
@@ -1209,6 +1678,7 @@ void main() {
     backendSelect.addEventListener("change", e => {
       state.backend = e.target.value;
       cudaHasFrame = false;
+      applyPerfPreset(state.backend === "cuda" ? "hq" : "fast");
       updateBackendUI();
     });
     updateBackendUI();
@@ -1220,16 +1690,19 @@ void main() {
           updateBackendUI();
         } else if (state.backend === "cuda") {
           state.backend = "webgl2";
+          applyPerfPreset("fast");
           updateBackendUI();
         }
       }).catch(() => {
         if (state.backend === "cuda") {
           state.backend = "webgl2";
+          applyPerfPreset("fast");
           updateBackendUI();
         }
       });
     } else if (state.backend === "cuda") {
       state.backend = "webgl2";
+      applyPerfPreset("fast");
       updateBackendUI();
     }
 
@@ -1238,12 +1711,13 @@ void main() {
     let frameMsSmooth = 16.6;
 
     function frame(now) {
-      const dt = Math.min(0.1, (now - lastTime) * 0.001);
+      const rawDt = Math.max(0.0, (now - lastTime) * 0.001);
+      const dt = Math.min(0.1, rawDt);
       lastTime = now;
-      if (dt > 0) {
-        const instFps = 1.0 / dt;
+      if (rawDt > 0.0) {
+        const instFps = 1.0 / rawDt;
         fpsSmooth = fpsSmooth * 0.9 + instFps * 0.1;
-        frameMsSmooth = frameMsSmooth * 0.9 + (dt * 1000.0) * 0.1;
+        frameMsSmooth = frameMsSmooth * 0.9 + (rawDt * 1000.0) * 0.1;
       }
 
       stepMovement(dt);

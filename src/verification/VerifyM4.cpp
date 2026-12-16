@@ -483,6 +483,108 @@ bool runMilestone4Verification(GLFWwindow* window, RenderPipeline& pipeline, Cam
     std::cout << "[PASS] 4-Stage 1080p Ablation verified cleanly (Stage3 Kernel Speedup: "
               << stage3SpeedupVs0_1080 << "x vs Baseline, "
               << stage3SpeedupVs1_1080 << "x vs EarlyTerm, PSNR >= 40 dB).\n";
+
+    // ------------------------------------------------------------------------
+    // Check 4: Keplerian Disk Rotation, Long-Time Dual-Phase OccGrid Consistency & Mass Scale-Invariance
+    // ------------------------------------------------------------------------
+    cfg = RenderConfig{};
+    cfg.metricType = static_cast<int>(MetricType::Kerr);
+    cfg.spinA = 0.99f;
+    cfg.diskEnabled = true;
+    cfg.diskMode = static_cast<int>(DiskMode::Volumetric3D);
+    cfg.diskInnerR = static_cast<float>(kerrProgradeIsco(1.0, 0.99));
+    cfg.diskOuterR = 16.0f;
+    cfg.diskHalfHeight = 0.70f;
+    cfg.volOpticalDepth = 1.8f;
+    cfg.volTurbulence = 0.75f;
+    cfg.volStepSize = 0.24f;
+    cfg.diskRotationEnabled = true;
+    cfg.diskFlowCycle = 16.0f;
+    cfg.earlyTermEnabled = true;
+    cfg.leapfrogEnabled = true;
+    cfg.bloomEnabled = false;
+    cfg.renderScale = 0.5f;
+
+    camera.reset();
+    cfg.diskTime = 0.0f;
+    cfg.occupancyGridEnabled = true;
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+    std::vector<float> rotT0;
+    int rw4 = 0, rh4 = 0;
+    pipeline.readBackHdrOutput(rotT0, rw4, rh4);
+
+    cfg.diskTime = 4.0f;
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+    std::vector<float> rotT4;
+    pipeline.readBackHdrOutput(rotT4, rw4, rh4);
+    double rotRmse04 = 0.0, rotL1_04 = 0.0;
+    computeMetricsTonemapped(rotT0, rotT4, cfg.exposure, rotRmse04, rotL1_04);
+    if (rotRmse04 <= 1e-3) {
+        std::cerr << "[FAIL] Disk rotation produced negligible visual delta at t=4.0: RMSE=" << rotRmse04 << "\n";
+        return false;
+    }
+
+    // Long-time t=120.0M: verify rotation-invariant OccupancyGrid still matches OccGrid=OFF (>= 40 dB)
+    cfg.diskTime = 120.0f;
+    cfg.occupancyGridEnabled = false;
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+    std::vector<float> rotRef120;
+    pipeline.readBackHdrOutput(rotRef120, rw4, rh4);
+
+    cfg.occupancyGridEnabled = true;
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+    std::vector<float> rotOcc120;
+    pipeline.readBackHdrOutput(rotOcc120, rw4, rh4);
+    double rotOccRmse = 0.0, rotOccL1 = 0.0;
+    double rotOccPsnr = computeMetricsTonemapped(rotRef120, rotOcc120, cfg.exposure, rotOccRmse, rotOccL1);
+    if (rotOccPsnr < 40.0) {
+        std::cerr << "[FAIL] Long-time rotated disk OccGrid consistency PSNR=" << rotOccPsnr << " dB < 40 dB\n";
+        return false;
+    }
+    std::cout << "[PASS] Keplerian Rotating Disk: RMSE(t=4 vs 0)=" << rotRmse04
+              << ", Long-time(t=120M) OccGrid PSNR=" << rotOccPsnr << " dB (>= 40 dB)\n";
+
+    // Mass scale-invariance check: M=1 at r=18 vs M=5 at r=90 with fixed config escapeRadius=60, leapfrogRadius=22
+    cfg = RenderConfig{};
+    cfg.metricType = static_cast<int>(MetricType::Schwarzschild);
+    cfg.diskEnabled = false;
+    cfg.bloomEnabled = false;
+    cfg.earlyTermEnabled = true;
+    cfg.leapfrogEnabled = true;
+    cfg.renderScale = 0.5f;
+    cfg.adaptiveTol = 1e-4f;
+    cfg.maxSteps = 320;
+    cfg.escapeRadius = 60.0f;
+    cfg.leapfrogRadius = 22.0f;
+
+    camera.reset();
+    cfg.bhMass = 1.0f;
+    camera.setOrbitDistance(18.0f);
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+    std::vector<float> scaleRefM1;
+    pipeline.readBackHdrOutput(scaleRefM1, rw4, rh4);
+
+    cfg.bhMass = 5.0f;
+    camera.setOrbitDistance(90.0f);
+    pipeline.renderFrame(camera, 1920, 1080);
+    glFinish();
+    std::vector<float> scaleM5;
+    pipeline.readBackHdrOutput(scaleM5, rw4, rh4);
+
+    double scaleRmse = 0.0, scaleL1 = 0.0;
+    double scalePsnr = computeMetricsTonemapped(scaleRefM1, scaleM5, cfg.exposure, scaleRmse, scaleL1);
+    if (scalePsnr < 45.0) {
+        std::cerr << "[FAIL] Mass scale-invariance (M=5, r=90 vs M=1, r=18) PSNR=" << scalePsnr << " dB < 45 dB\n";
+        return false;
+    }
+    std::cout << "[PASS] Approximation Distance Mass Scale-Invariance (M=5 vs M=1): PSNR="
+              << scalePsnr << " dB (RMSE=" << scaleRmse << ")\n";
+
     std::cout << "=== Milestone 4 Verification Complete (Outputs in " << outDir << ") ===\n\n";
     return true;
 }

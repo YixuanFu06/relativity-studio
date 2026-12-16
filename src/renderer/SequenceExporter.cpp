@@ -137,6 +137,10 @@ bool exportCameraSequence(RenderPipeline& pipeline,
 
         if (seqCfg.preset == SequencePreset::KerrFlyby) {
             cfg.spinA = kf.spinA;
+            if (cfg.diskRotationEnabled) {
+                // Step disk dynamical time once per exported frame (frozen across SPP jitter samples)
+                cfg.diskTime = savedCfg.diskTime + (static_cast<float>(f) / 30.0f) * cfg.diskTimeScale;
+            }
         }
 
         // Allocate/resize targets to exact requested frame resolution & update aspect

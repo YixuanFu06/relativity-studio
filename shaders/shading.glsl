@@ -63,7 +63,7 @@ vec3 approxBlackbodyTint(float tempK) {
     return (t < 0.5) ? mix(cool, mid, t * 2.0) : mix(mid, hot, (t - 0.5) * 2.0);
 }
 
-vec3 sampleUniverseSkybox(vec3 dir, bool universeB, float gCam) {
+vec3 sampleUniverseSkybox(vec3 dir, bool universeB, float gCam, float lensedDilution) {
     vec3 radiance = vec3(0.0);
     if (universeB) {
         vec2 skyUv = equirectangularUv(dir);
@@ -72,11 +72,13 @@ vec3 sampleUniverseSkybox(vec3 dir, bool universeB, float gCam) {
         vec2 skyUv = equirectangularUv(dir);
         radiance = texture(uSkyboxTex, skyUv).rgb * uPostParams.z;
     } else {
-        radiance = proceduralHdrSkybox(dir, uPostParams.z);
+        // Dilute sub-pixel point stars under extreme photon-ring lensing (1-SPP anti-speckle)
+        radiance = proceduralHdrSkybox(dir, uPostParams.z * lensedDilution);
     }
     radiance = overlayCelestialGrid(radiance, dir, uPostParams.y);
 
     if (uRelativityFlags.z != 0 && dot(uCamBetaPad.xyz, uCamBetaPad.xyz) > 1e-8) {
+        // [RESTORED-D5] Desktop observer aberration skybox boost + 6500K blackbody LUT shift
         vec3 baseWhite = max(sampleBlackbodyLut(6500.0), vec3(1e-4));
         vec3 shiftedTint = sampleBlackbodyLut(6500.0 * gCam) / baseWhite;
         float g4 = clamp(gCam * gCam * gCam * gCam, 0.02, 40.0);
@@ -85,7 +87,70 @@ vec3 sampleUniverseSkybox(vec3 dir, bool universeB, float gCam) {
     return radiance;
 }
 
-vec4 shadePlanarDisk(vec3 hitPos, float rDisk, float innerR, float outerR, float baseTemp, float brightness, float gFactor) {
+void computeDiskFlowPhases(float r, float M, float a, out float delta0, out float delta1, out float w1) {
+    float tGeom = uTimeParams.x;
+    if (uAccelFlags.w == 0 || abs(tGeom) <= 1e-6) {
+        delta0 = 0.0;
+        delta1 = 0.0;
+        w1 = 1.0;
+        return;
+    }
+    float cycleGeom = max(uTimeParams.y, 1e-3);
+    float omegaK = computeKeplerianOmega(r, M, a);
+    float phase = tGeom / cycleGeom;
+    float u0 = fract(phase);
+    float u1 = fract(phase + 0.5);
+    float tri1 = 1.0 - abs(2.0 * u1 - 1.0);
+    w1 = tri1 * tri1 * (3.0 - 2.0 * tri1);
+    delta0 = omegaK * (u0 - 0.5) * cycleGeom;
+    delta1 = omegaK * (u1 - 0.5) * cycleGeom;
+}
+
+// [RESTORED-D3] Desktop planar spiral pattern & procedural 3+1 octave wispy 3D disk noise
+float evalPlanarSpiralPattern(vec3 posRot, float r) {
+    float angle = atan(posRot.z, posRot.x);
+    float spiral1 = 0.5 + 0.5 * sin(r * 2.8 - angle * 3.0);
+    float spiral2 = 0.5 + 0.5 * cos(r * 5.4 + angle * 2.0);
+    return 0.68 + 0.32 * mix(spiral1, spiral2, 0.45);
+}
+
+float diskFbm3(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 3; ++i) {
+        v += a * skyNoise3(p);
+        p = p * 2.13 + vec3(13.1, 7.7, 5.3);
+        a *= 0.5;
+    }
+    return v / 0.875;
+}
+
+float evalWispSample(vec3 p, float rCyl, float scaleM, float rotAngle) {
+    vec3 pRot = rotateAroundY(p, rotAngle);
+    vec3 pNoise = vec3(pRot.x * (1.15 / scaleM), pRot.y * (3.6 / scaleM), pRot.z * (1.15 / scaleM));
+    float baseN = diskFbm3(pNoise);
+    float detail = skyNoise3(pNoise * 4.2 + vec3(4.7, -1.9, 3.1));
+    float blended = 0.78 * baseN + 0.22 * detail;
+    return pow(clamp((blended - 0.16) / 0.70, 0.0, 1.0), 1.45);
+}
+
+float sampleDiskTurbulenceField(vec3 p, float rCyl, float M, float a, vec3 volBoxExt) {
+    float scaleM = max(M, 1.0);
+    float twist = 3.5 / max(rCyl / scaleM, 0.5);
+    float delta0, delta1, w1;
+    computeDiskFlowPhases(rCyl, M, a, delta0, delta1, w1);
+
+    float s1 = evalWispSample(p, rCyl, scaleM, -delta1 - twist);
+    if (w1 >= 0.9999) {
+        return s1;
+    }
+    float s0 = evalWispSample(p, rCyl, scaleM, -delta0 - twist + 1.941611);
+    float w0 = 1.0 - w1;
+    float normGain = inversesqrt(max(w0 * w0 + w1 * w1, 0.25));
+    return clamp(0.5 + (mix(s0, s1, w1) - 0.5) * normGain, 0.0, 1.0);
+}
+
+vec4 shadePlanarDisk(vec3 hitPos, float rDisk, float innerR, float outerR, float baseTemp, float brightness, float gFactor, float M, float a) {
     float r = rDisk;
     if (r < innerR || r > outerR) return vec4(0.0);
 
@@ -96,10 +161,17 @@ vec4 shadePlanarDisk(vec3 hitPos, float rDisk, float innerR, float outerR, float
     float tempProfile = pow(rNorm, -0.75) * pow(max(1.0 - sqrt(1.0 / rNorm), 0.0), 0.25);
     float localTemp = baseTemp * clamp(tempProfile * 2.1, 0.15, 1.5);
 
-    float angle = atan(hitPos.z, hitPos.x);
-    float spiral1 = 0.5 + 0.5 * sin(r * 2.8 - angle * 3.0);
-    float spiral2 = 0.5 + 0.5 * cos(r * 5.4 + angle * 2.0);
-    float ringMod = 0.68 + 0.32 * mix(spiral1, spiral2, 0.45);
+    float delta0, delta1, w1;
+    computeDiskFlowPhases(max(r, innerR * 0.5), M, a, delta0, delta1, w1);
+    vec3 pRot1 = (delta1 == 0.0) ? hitPos : rotateAroundY(hitPos, -delta1);
+    float ringMod = evalPlanarSpiralPattern(pRot1, r);
+    if (w1 < 0.9999) {
+        vec3 pRot0 = rotateAroundY(hitPos, -delta0 + 1.941611);
+        float m0 = evalPlanarSpiralPattern(pRot0, r);
+        float w0 = 1.0 - w1;
+        float normGain = inversesqrt(max(w0 * w0 + w1 * w1, 0.25));
+        ringMod = clamp(0.84 + (mix(m0, ringMod, w1) - 0.84) * normGain, 0.68, 1.0);
+    }
 
     float radialFalloff = pow(rNorm, -1.65);
     float alpha = clamp(innerEdge * outerEdge * (0.78 + 0.22 * ringMod), 0.0, 0.98);
@@ -146,7 +218,11 @@ bool isPointOccupied(vec3 pos) {
 }
 
 float volumetricStepSize() {
-    return clamp(min(uVolumeParams.w, max(0.35 * uVolumeParams.x, 0.03)), 0.03, 0.50);
+    // Only clamp step size to 0.35*H during extreme thin-disk convergence tests (H < 0.18),
+    // so normal volumetric disks run at the full configured volStepSize without step inflation.
+    return (uVolumeParams.x < 0.18)
+        ? clamp(min(uVolumeParams.w, max(0.35 * uVolumeParams.x, 0.03)), 0.03, 0.50)
+        : clamp(uVolumeParams.w, 0.03, 0.50);
 }
 
 void integrateVolumetricSegment(vec3 p0,
@@ -160,6 +236,7 @@ void integrateVolumetricSegment(vec3 p0,
                                 inout float transmittance,
                                 inout float gWeightSum,
                                 inout float gWeightedAccum) {
+    // [RESTORED-D3] Desktop controllable-H/tau Gaussian volumetric radiative transfer + IGN jitter
     float segLen = length(p1 - p0);
     if (segLen <= 1e-6 || transmittance <= 0.005) return;
 
@@ -179,9 +256,16 @@ void integrateVolumetricSegment(vec3 p0,
     int spectralMode = uRelativityFlags.y;
     vec3 volBoxExt = vec3(uAccelParams.y, uAccelParams.z, uAccelParams.y);
 
+    // Per-pixel Interleaved Gradient Noise jitter eliminates checkerboard/moiré aliasing on grazing lensed arcs;
+    // keep centered (0.5) in offline multi-sample accumulation and narrowed (0.35..0.65) in real-time to prevent inner-edge grain.
+    vec2 pxCoord = vec2(gl_GlobalInvocationID.xy);
+    float pxJitter = (uModeFlags.w != 0)
+        ? 0.5
+        : mix(0.35, 0.65, fract(52.9829189 * fract(dot(pxCoord, vec2(0.06711056, 0.00583715)))));
+
     for (int s = 0; s < nSub; ++s) {
         if (transmittance <= 0.005) break;
-        float t = (float(s) + 0.5) / float(nSub);
+        float t = (float(s) + pxJitter) / float(nSub);
         vec3 p = mix(p0, p1, t);
 
         float absY = abs(p.y);
@@ -193,16 +277,22 @@ void integrateVolumetricSegment(vec3 p0,
         float innerEdge = smoothstep(innerR, innerR + 0.45, rCyl);
         float outerEdge = 1.0 - smoothstep(outerR - 3.0, outerR, rCyl);
         float rNorm = max(rCyl / max(innerR, 1e-4), 1.0001);
-        float radialDensity = innerEdge * outerEdge * pow(rNorm, -1.15);
+        float tNorm = clamp((rCyl - innerR) / max(outerR - innerR, 1e-4), 0.0, 1.0);
+        float radialDensity = innerEdge * outerEdge * mix(pow(max(1.0 - tNorm, 0.0), 1.15), pow(rNorm, -0.75), 0.35);
         if (radialDensity <= 1e-5) continue;
 
         float yNorm = absY / H;
         float vertCutoff = 1.0 - smoothstep(2.6, 3.1, yNorm);
         float vertProfile = (0.39894228 / H) * exp(-0.5 * yNorm * yNorm) * vertCutoff;
 
-        vec3 volUv = clamp((p / volBoxExt) * 0.5 + 0.5, vec3(0.0), vec3(1.0));
-        float turbSample = texture(uVolumeDensityTex, volUv).r;
-        float turbMod = mix(1.0, 0.15 + 1.45 * turbSample, uVolumeParams.z);
+        float turbMod = 1.0;
+        float turbEmit = 1.0;
+        if (uVolumeParams.z > 1e-4) {
+            float turbSample = sampleDiskTurbulenceField(p, max(rCyl, innerR * 0.5), M, a, volBoxExt);
+            float midFloor = mix(0.12, 0.06, smoothstep(0.0, 0.85, yNorm));
+            turbMod = mix(1.0, midFloor + 1.55 * turbSample, uVolumeParams.z);
+            turbEmit = mix(1.0, 0.12 + 1.55 * turbSample, uVolumeParams.z);
+        }
 
         float rho = radialDensity * vertProfile * turbMod;
         if (rho <= 1e-5) continue;
@@ -210,23 +300,25 @@ void integrateVolumetricSegment(vec3 p0,
         float gDisk = computeKeplerianRedshift(max(rCyl, innerR * 0.5), M, a, E_phys, Lz_phys, gCam);
         float gEff = beamingOn ? clamp(gDisk, 0.15, 3.0) : 1.0;
         float g4 = gEff * gEff * gEff * gEff;
+        float gSpectral = beamingOn ? mix(1.0, gEff, 0.55) : 1.0;
 
-        float tempProfile = pow(rNorm, -0.75) * pow(max(1.0 - sqrt(1.0 / rNorm), 0.0), 0.25);
-        float localTemp = baseTemp * clamp(tempProfile * 2.1, 0.15, 1.5);
+        float tempProfile = 0.88 * pow(rNorm, -0.72) * (0.85 + 0.15 * smoothstep(innerR, innerR + 0.55 * max(M, 1.0), rCyl));
+        float localTemp = baseTemp * clamp(tempProfile, 0.22, 1.35);
 
         vec3 color;
         if (spectralMode == 0) {
             color = approxBlackbodyTint(localTemp);
         } else if (spectralMode == 1) {
-            color = sampleBlackbodyLut(localTemp * gEff);
+            color = sampleBlackbodyLut(localTemp * gSpectral);
         } else {
-            color = integrateBlackbodyDirect(localTemp * gEff);
+            color = integrateBlackbodyDirect(localTemp * gSpectral);
         }
 
         float dTau = uVolumeParams.y * rho * (subDs / max(gEff, 0.2));
         float stepTrans = exp(-dTau);
         float stepAlpha = 1.0 - stepTrans;
-        vec3 sourceObs = color * (brightness * pow(rNorm, -1.45) * g4);
+        float radialEmit = mix(pow(max(1.0 - tNorm, 0.0), 1.05), pow(rNorm, -0.85), 0.35);
+        vec3 sourceObs = color * (brightness * radialEmit * turbEmit * g4);
 
         accumDisk += transmittance * stepAlpha * sourceObs;
         float wG = transmittance * stepAlpha;

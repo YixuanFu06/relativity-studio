@@ -166,24 +166,54 @@ __device__ void rk4Step(Vec3& x, Vec3& v, float dt, float M, float a, int metric
     v = norm3(v + (k1v + k2v * 2.0f + k3v * 2.0f + k4v) * (dt / 6.0f));
 }
 
-__device__ void cashKarpStep(Vec3& x, Vec3& v, float& dt, float M, float a, int metricType) {
-    Vec3 x5 = x, v5 = v;
-    rk4Step(x5, v5, dt, M, a, metricType);
+__device__ bool cashKarpStep(Vec3& x, Vec3& v, float& h, float M, float a, int metricType, float minH, float maxH) {
+    Vec3 k1x = v;
+    Vec3 k1v = geodesicAccel(x, v, M, a, metricType);
 
-    Vec3 x4 = x, v4 = v;
-    rk4Step(x4, v4, 0.5f * dt, M, a, metricType);
-    rk4Step(x4, v4, 0.5f * dt, M, a, metricType);
+    Vec3 x2 = x + k1x * (0.2f * h);
+    Vec3 k2x = v + k1v * (0.2f * h);
+    Vec3 k2v = geodesicAccel(x2, k2x, M, a, metricType);
 
-    float err = len3(x5 - x4) + 0.5f * len3(v5 - v4);
-    float tol = 8e-4f;
-    if (err < tol || dt <= 0.025f) {
-        x = x4;
-        v = v4;
-        float scale = (err > 1e-8f) ? clampf(0.9f * powf(tol / err, 0.2f), 0.7f, 1.35f) : 1.3f;
-        dt = clampf(dt * scale, 0.025f, 0.65f);
-    } else {
-        dt = fmaxf(0.025f, dt * 0.55f);
+    Vec3 x3 = x + (k1x * (3.0f / 40.0f) + k2x * (9.0f / 40.0f)) * h;
+    Vec3 k3x = v + (k1v * (3.0f / 40.0f) + k2v * (9.0f / 40.0f)) * h;
+    Vec3 k3v = geodesicAccel(x3, k3x, M, a, metricType);
+
+    Vec3 x4 = x + (k1x * 0.3f - k2x * 0.9f + k3x * 1.2f) * h;
+    Vec3 k4x = v + (k1v * 0.3f - k2v * 0.9f + k3v * 1.2f) * h;
+    Vec3 k4v = geodesicAccel(x4, k4x, M, a, metricType);
+
+    Vec3 x5 = x + (k1x * (-11.0f / 54.0f) + k2x * 2.5f - k3x * (70.0f / 27.0f) + k4x * (35.0f / 27.0f)) * h;
+    Vec3 k5x = v + (k1v * (-11.0f / 54.0f) + k2v * 2.5f - k3v * (70.0f / 27.0f) + k4v * (35.0f / 27.0f)) * h;
+    Vec3 k5v = geodesicAccel(x5, k5x, M, a, metricType);
+
+    Vec3 x6 = x + (k1x * (1631.0f / 55296.0f) + k2x * (175.0f / 512.0f) + k3x * (575.0f / 13824.0f)
+                   + k4x * (44275.0f / 110592.0f) + k5x * (253.0f / 4096.0f)) * h;
+    Vec3 k6x = v + (k1v * (1631.0f / 55296.0f) + k2v * (175.0f / 512.0f) + k3v * (575.0f / 13824.0f)
+                   + k4v * (44275.0f / 110592.0f) + k5v * (253.0f / 4096.0f)) * h;
+    Vec3 k6v = geodesicAccel(x6, k6x, M, a, metricType);
+
+    Vec3 outX5 = x + (k1x * (37.0f / 378.0f) + k3x * (250.0f / 621.0f) + k4x * (125.0f / 594.0f) + k6x * (512.0f / 1771.0f)) * h;
+    Vec3 outV5 = v + (k1v * (37.0f / 378.0f) + k3v * (250.0f / 621.0f) + k4v * (125.0f / 594.0f) + k6v * (512.0f / 1771.0f)) * h;
+
+    Vec3 outX4 = x + (k1x * (2825.0f / 27648.0f) + k3x * (18575.0f / 48384.0f) + k4x * (13525.0f / 55296.0f)
+                      + k5x * (277.0f / 14336.0f) + k6x * 0.25f) * h;
+    Vec3 outV4 = v + (k1v * (2825.0f / 27648.0f) + k3v * (18575.0f / 48384.0f) + k4v * (13525.0f / 55296.0f)
+                      + k5v * (277.0f / 14336.0f) + k6v * 0.25f) * h;
+
+    float posScale = fmaxf(1.0f, len3(outX5));
+    float velScale = fmaxf(1.0f, len3(outV5));
+    float err = fmaxf(len3(outX5 - outX4) / posScale, len3(outV5 - outV4) / velScale);
+    const float tol = 2e-4f;
+    float ratio = err / tol;
+    if (ratio <= 1.0f || h <= minH) {
+        x = outX5;
+        v = norm3(outV5);
+        float factor = (ratio > 1e-10f) ? (0.9f * powf(ratio, -0.2f)) : 2.0f;
+        h = clampf(h * clampf(factor, 0.25f, 2.2f), minH, maxH);
+        return true;
     }
+    h = fmaxf(minH, h * fmaxf(0.2f, 0.9f * powf(ratio, -0.25f)));
+    return false;
 }
 
 __device__ Vec3 acesFilmic(Vec3 x) {
@@ -248,15 +278,6 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
     }
 
     int outIdx = py * width + px;
-    if (p.debugView == 1) {
-        outRgba[outIdx] = make_uchar4(
-            static_cast<unsigned char>(clampf(rayDir.x * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f),
-            static_cast<unsigned char>(clampf(rayDir.y * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f),
-            static_cast<unsigned char>(clampf(rayDir.z * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f),
-            255
-        );
-        return;
-    }
 
     float M = p.mass;
     float a = clampf(p.spin, -0.99f, 0.99f) * M;
@@ -265,14 +286,18 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
         : (p.metricType == 1 ? (M + sqrtf(fmaxf(M * M - a * a, 0.02f * M * M))) : 0.0f);
     float rTrap = rHorizon * 1.03f;
 
-    float rInner = (p.metricType == 1) ? mixf(6.0f * M, 1.45f * M, fmaxf(0.0f, p.spin)) : 3.0f * M;
+    float rInner = (p.metricType == 1) ? mixf(6.0f * M, 1.45f * M, fmaxf(0.0f, p.spin)) : 6.0f * M;
     rInner = fmaxf(rInner, rHorizon * 1.18f);
     float rOuter = 11.5f * M;
 
     Vec3 x = camPos;
     Vec3 v = rayDir;
-    float dt = 0.14f;
-    float escapeR = fmaxf(len3(camPos) + 18.0f, 38.0f);
+    float scaleM = fmaxf(M, 1.0f);
+    float fixedDt = 0.14f * scaleM;
+    float minH = 0.015f * scaleM;
+    float maxH = 1.6f * scaleM;
+    float h = clampf(0.10f * (len3(camPos) / fmaxf(M, 1e-4f)), minH, maxH);
+    float escapeR = fmaxf(fmaxf(len3(camPos) + 18.0f * scaleM, 60.0f * M), 38.0f);
 
     Vec3 accumColor = v3(0.0f, 0.0f, 0.0f);
     float transmittance = 1.0f;
@@ -280,7 +305,7 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
     bool trapped = false;
     int stepsTaken = 0;
 
-    for (int i = 0; i < 420; ++i) {
+    for (int i = 0; i < 1024; ++i) {
         if (i >= p.maxSteps) break;
         stepsTaken = i + 1;
 
@@ -295,14 +320,16 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
             break;
         }
 
-        float scaleR = clampf(r / (3.2f * M), 0.35f, 3.2f);
-        float stepDt = dt * scaleR;
         if (p.integratorType == 0) {
+            float stepDt = fixedDt * clampf(r / (3.2f * M), 0.35f, 3.2f);
             rk4Step(x, v, stepDt, M, a, p.metricType);
         } else {
-            float adaptDt = stepDt;
-            cashKarpStep(x, v, adaptDt, M, a, p.metricType);
-            dt = clampf(adaptDt / scaleR, 0.03f, 0.35f);
+            if (p.diskEnabled == 1 && p.metricType != 2 && fabsf(x.y) < 1.5f * scaleM && r < rOuter * 1.15f) {
+                h = fminf(h, 0.45f * scaleM);
+            }
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                if (cashKarpStep(x, v, h, M, a, p.metricType, minH, maxH)) break;
+            }
         }
 
         if (p.diskEnabled == 1 && p.metricType != 2) {
@@ -315,10 +342,30 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
                     float radialProfile = powf(fmaxf(1.0f - tNorm, 0.0f), 1.45f) * smoothstepf(rInner, rInner + 0.55f * M, rho);
 
                     float angle = atan2f(hit.z, hit.x);
-                    float omega = sqrtf(M / fmaxf(rho * rho * rho, 1e-4f));
-                    float shearAngle = angle + p.time * omega * 1.8f + 4.5f / fmaxf(rho, 0.5f);
-                    Vec3 sampleP = v3(rho * cosf(shearAngle), 0.0f, rho * sinf(shearAngle)) * 1.15f;
-                    float turb = (p.volumetricDisk == 1) ? (0.45f + 0.95f * fbm(sampleP)) : 1.0f;
+                    float omega = sqrtf(M) / fmaxf(powf(rho, 1.5f) + a * sqrtf(M), 1e-4f);
+                    float cycle = 16.0f * M;
+                    float tGeom = p.time * M;
+                    float phase = tGeom / fmaxf(cycle, 1e-3f);
+                    float u0 = fractf(phase);
+                    float u1 = fractf(phase + 0.5f);
+                    float tri1 = 1.0f - fabsf(2.0f * u1 - 1.0f);
+                    float w1 = tri1 * tri1 * (3.0f - 2.0f * tri1);
+                    float w0 = 1.0f - w1;
+                    float delta0 = omega * (u0 - 0.5f) * cycle;
+                    float delta1 = omega * (u1 - 0.5f) * cycle;
+                    float turb = 1.0f;
+                    if (p.volumetricDisk == 1) {
+                        float a1 = angle - delta1 + 4.5f / fmaxf(rho, 0.5f);
+                        float t1 = fbm(v3(rho * cosf(a1), 0.0f, rho * sinf(a1)) * 1.15f);
+                        float tBlend = t1;
+                        if (w1 < 0.9999f) {
+                            float a0 = angle - delta0 + 1.941611f + 4.5f / fmaxf(rho, 0.5f);
+                            float t0 = fbm(v3(rho * cosf(a0), 0.0f, rho * sinf(a0)) * 1.15f);
+                            float normGain = rsqrtf(fmaxf(w0 * w0 + w1 * w1, 0.25f));
+                            tBlend = clampf(0.5f + (mixf(t0, t1, w1) - 0.5f) * normGain, 0.0f, 1.0f);
+                        }
+                        turb = 0.45f + 0.95f * tBlend;
+                    }
 
                     Vec3 tangentVel = norm3(v3(-hit.z, 0.0f, hit.x));
                     float vOrb = clampf(sqrtf(M / fmaxf(rho - 2.0f * M * (1.0f - 0.5f * p.spin), 0.35f * M)), 0.0f, 0.72f);
@@ -348,8 +395,25 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
                                   (1.0f - smoothstepf(rOuter * 0.65f, rOuter * 1.05f, rho));
                     float ds = len3(x - xPrev);
 
-                    float angle = atan2f(x.z, x.x) + p.time * 0.35f / fmaxf(powf(rho, 1.2f), 0.5f) + 3.0f / fmaxf(rho, 0.5f);
-                    float volNoise = fbm(v3(rho * 1.1f * cosf(angle), x.y * 3.5f, rho * 1.1f * sinf(angle)));
+                    float angle = atan2f(x.z, x.x);
+                    float omega = sqrtf(M) / fmaxf(powf(rho, 1.5f) + a * sqrtf(M), 1e-4f);
+                    float cycle = 16.0f * M;
+                    float tGeom = p.time * M;
+                    float phase = tGeom / fmaxf(cycle, 1e-3f);
+                    float u0 = fractf(phase);
+                    float u1 = fractf(phase + 0.5f);
+                    float tri1 = 1.0f - fabsf(2.0f * u1 - 1.0f);
+                    float w1 = tri1 * tri1 * (3.0f - 2.0f * tri1);
+                    float w0 = 1.0f - w1;
+                    float a1 = angle - omega * (u1 - 0.5f) * cycle + 3.0f / fmaxf(rho, 0.5f);
+                    float n1 = fbm(v3(rho * 1.1f * cosf(a1), x.y * 3.5f, rho * 1.1f * sinf(a1)));
+                    float volNoise = n1;
+                    if (w1 < 0.9999f) {
+                        float a0 = angle - omega * (u0 - 0.5f) * cycle + 1.941611f + 3.0f / fmaxf(rho, 0.5f);
+                        float n0 = fbm(v3(rho * 1.1f * cosf(a0), x.y * 3.5f, rho * 1.1f * sinf(a0)));
+                        float normGain = rsqrtf(fmaxf(w0 * w0 + w1 * w1, 0.25f));
+                        volNoise = clampf(0.5f + (mixf(n0, n1, w1) - 0.5f) * normGain, 0.0f, 1.0f);
+                    }
                     float dens = hMask * rMask * powf(volNoise, 1.4f) * p.diskDensity * 0.9f;
 
                     if (dens > 0.004f) {
@@ -371,7 +435,10 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
     }
 
     Vec3 outCol;
-    if (p.debugView == 2) {
+    if (p.debugView == 1) {
+        Vec3 fv = norm3(v);
+        outCol = v3(fv.x * 0.5f + 0.5f, fv.y * 0.5f + 0.5f, fv.z * 0.5f + 0.5f);
+    } else if (p.debugView == 2) {
         float t = clampf(static_cast<float>(stepsTaken) / static_cast<float>(p.maxSteps > 0 ? p.maxSteps : 1), 0.0f, 1.0f);
         outCol = mix3(v3(0.05f, 0.15f, 0.55f), v3(0.10f, 0.85f, 0.45f), smoothstepf(0.0f, 0.45f, t));
         outCol = mix3(outCol, v3(1.0f, 0.85f, 0.15f), smoothstepf(0.4f, 0.75f, t));
@@ -390,7 +457,8 @@ __global__ void raymarchKernel(int width, int height, RenderParams p, uchar4* ou
             float universeSign = (p.metricType == 2 && dot3(x, camPos) < 0.0f) ? -1.0f : 1.0f;
             bg = sampleSkybox(v, universeSign, p.gridOpacity);
         }
-        Vec3 hdr = (accumColor + bg * transmittance) * aberrationBoost;
+        float obsBoost = (p.beamingEnabled == 1) ? aberrationBoost : 1.0f;
+        Vec3 hdr = (accumColor + bg * transmittance) * obsBoost;
         Vec3 mapped = acesFilmic(hdr * p.exposure);
         outCol = v3(powf(mapped.x, 1.0f / 2.2f), powf(mapped.y, 1.0f / 2.2f), powf(mapped.z, 1.0f / 2.2f));
     }

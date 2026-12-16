@@ -14,7 +14,8 @@ namespace rs {
 enum class RuntimePreset : int {
     DevIGPU = 0,
     Realtime1080p = 1,
-    OfflineHQ = 2
+    OfflineHQ = 2,
+    Balanced = 3
 };
 
 enum class MetricType : int {
@@ -74,6 +75,10 @@ struct RenderConfig {
     float diskOuterR = 16.0f;
     float diskBaseTemp = 6500.0f;
     float diskBrightness = 2.2f;
+    bool diskRotationEnabled = true;
+    float diskTime = 0.0f;       // Dynamical time tau (units of M/c^3)
+    float diskTimeScale = 1.0f;  // Interactive playback rate (tau per second)
+    float diskFlowCycle = 16.0f; // Dual-phase shear loop cycle (units of M/c^3)
 
     // Relativistic Radiative Transfer, Spectral & Kinematics (Milestone 3)
     bool beamingEnabled = true;
@@ -140,6 +145,7 @@ public:
 
     void resetAccumulation();
     void setBenchmarkTimingMode(bool enabled);
+    void setCollectStats(bool enabled) { collectStats_ = enabled; }
     void drainGpuTimers();
 
 private:
@@ -179,10 +185,13 @@ private:
     float cachedOccOuterR_ = -1.0f;
     float cachedOccHalfH_ = -1.0f;
     float cachedOccTurb_ = -1.0f;
+    bool cachedOccRotInv_ = false;
 
     GLuint emptyVao_ = 0;
     int frameIndex_ = 0;
     int accumCount_ = 0;
+    bool collectStats_ = false;
+    bool statsPending_ = false;
     RenderConfig prevConfig_{};
 };
 

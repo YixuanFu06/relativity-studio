@@ -22,8 +22,9 @@ layout(std140, binding = 3) uniform PhysicsUBO {
     vec4  uDiskParams;       // x = innerR, y = outerR, z = baseTemp, w = brightness
     ivec4 uRelativityFlags;  // x = beamingEnabled, y = spectralMode (0=NaiveRGB, 1=SpectralLUT, 2=DirectSpectral), z = aberrationEnabled, w = diskMode (0=Planar, 1=Volumetric)
     vec4  uVolumeParams;     // x = diskHalfHeight (H), y = volOpticalDepth (tau), z = volTurbulence, w = volStepSize
-    ivec4 uAccelFlags;       // x = earlyTermEnabled, y = leapfrogEnabled, z = occupancyGridEnabled, w = pad
+    ivec4 uAccelFlags;       // x = earlyTermEnabled, y = leapfrogEnabled, z = occupancyGridEnabled, w = diskRotationEnabled
     vec4  uAccelParams;      // x = leapfrogRadius, y = occBoxR, z = occBoxH, w = occMinCellSize
+    vec4  uTimeParams;       // x = diskTimeGeom, y = flowCycleGeom, z = unused, w = unused
 };
 
 const float PI = 3.14159265358979323846;
@@ -56,34 +57,57 @@ float hash13(vec3 p3) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+float skyNoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash13(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+}
+
+float skyFbm(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        v += a * skyNoise3(p);
+        p = p * 2.07 + vec3(13.1, 7.7, 5.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Desktop procedural skybox & calibrated starfield
 vec3 proceduralHdrSkybox(vec3 dir, float starIntensity) {
     vec3 d = normalize(dir);
 
-    // Galactic band tilted relative to world equator
-    float planeDist = abs(dot(d, normalize(vec3(0.32, 0.88, -0.35))));
-    float band = exp(-planeDist * planeDist * 18.0);
-    float core = exp(-dot(d - normalize(vec3(0.5, 0.0, 0.4)), d - normalize(vec3(0.5, 0.0, 0.4))) * 4.0);
+    // Deep cosmic blue nebula band matching the web showcase aesthetic
+    float band = exp(-pow((d.y * 0.85 + d.x * 0.35 - 0.1) * 4.5, 2.0));
+    float neb = skyFbm(d * 3.5 + vec3(7.0, 0.0, 0.0));
+    vec3 col = mix(vec3(0.007, 0.013, 0.030), vec3(0.085, 0.155, 0.33), band * neb);
 
-    vec3 col = vec3(0.008, 0.011, 0.022)
-             + band * vec3(0.14, 0.11, 0.19)
-             + core * vec3(0.65, 0.42, 0.30);
-
-    // Subtle multi-frequency nebula modulation
-    float modVal = 0.72 + 0.28 * sin(d.x * 7.0 + d.y * 5.0) * cos(d.z * 6.0 - d.x * 3.0);
-    col *= modVal;
-
-    // Procedural multi-scale HDR starfield
-    vec3 cell = floor(d * 260.0);
-    vec3 local = fract(d * 260.0) - 0.5;
-    float h = hash13(cell);
-    if (h > 0.965) {
-        float dist2 = dot(local, local);
-        float starMask = exp(-dist2 * 45.0);
-        float s = (h - 0.965) / 0.035;
-        float lum = (1.5 + 24.0 * s * s * s) * starIntensity;
-        float temp = hash13(cell + 19.3);
-        vec3 starColor = mix(vec3(0.70, 0.82, 1.25), vec3(1.25, 0.92, 0.65), temp);
-        col += starMask * lum * starColor;
+    // Crisp pinpoint HDR starfield calibrated so normal stars stay below bloom threshold
+    vec3 cell = floor(d * 210.0);
+    float rnd = hash13(cell + vec3(19.0));
+    if (rnd > 0.9935) {
+        vec3 center = normalize(cell + 0.5);
+        float dist = length(d - center) * 210.0;
+        float rank = (rnd - 0.9935) / 0.0065;
+        float starMask = smoothstep(0.42, 0.03, dist) * rank;
+        float lum = starMask * (1.2 + 2.4 * rank * rank) * starIntensity;
+        float temp = hash13(cell + 47.3);
+        vec3 starTint = mix(vec3(1.00, 0.64, 0.36), vec3(0.68, 0.84, 1.00), temp);
+        col += lum * pow(starTint, vec3(2.2));
     }
 
     return col;
@@ -92,16 +116,17 @@ vec3 proceduralHdrSkybox(vec3 dir, float starIntensity) {
 vec3 overlayCelestialGrid(vec3 baseCol, vec3 dir, float opacity) {
     if (opacity <= 0.001) return baseCol;
     vec2 uv = equirectangularUv(dir);
-    float lonLines = abs(fract(uv.x * 24.0) - 0.5); // every 15 deg
-    float latLines = abs(fract(uv.y * 12.0) - 0.5); // every 15 deg
+    float sinTheta = sin(clamp(uv.y * PI, 0.0, PI));
+    float lonLines = abs(fract(uv.x * 12.0) - 0.5); // every 30 deg
+    float latLines = abs(fract(uv.y * 6.0) - 0.5);  // every 30 deg
 
-    float lonMask = 1.0 - smoothstep(0.012, 0.028, lonLines);
-    float latMask = 1.0 - smoothstep(0.012, 0.028, latLines);
-    float equator = 1.0 - smoothstep(0.004, 0.012, abs(uv.y - 0.5));
+    float lonMask = (1.0 - smoothstep(0.008, 0.020, lonLines)) * sinTheta;
+    float latMask = 1.0 - smoothstep(0.008, 0.020, latLines);
+    float equator = 1.0 - smoothstep(0.003, 0.010, abs(uv.y - 0.5));
 
     float grid = max(lonMask, latMask);
-    vec3 gridColor = mix(vec3(0.25, 0.65, 1.0), vec3(1.0, 0.45, 0.20), equator);
-    return mix(baseCol, baseCol + gridColor * 0.85, max(grid, equator) * opacity);
+    vec3 gridColor = mix(vec3(0.18, 0.55, 0.95), vec3(0.95, 0.45, 0.20), equator);
+    return mix(baseCol, baseCol + gridColor * 0.45, max(grid, equator) * opacity);
 }
 
 // Perceptually uniform diagnostic colormap (dark blue -> cyan -> yellow -> red)

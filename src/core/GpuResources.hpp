@@ -34,10 +34,11 @@ struct alignas(16) PhysicsUBO {
     glm::vec4 diskParams{6.0f, 18.0f, 6500.0f, 2.2f}; // x=innerR, y=outerR, z=baseTemp, w=brightness
     glm::ivec4 relativityFlags{1, 1, 1, 0};          // x=beamingEnabled, y=spectralMode(0=Naive,1=LUT,2=Direct), z=aberrationEnabled, w=diskMode(0=Planar,1=Volumetric)
     glm::vec4 volumeParams{0.8f, 1.6f, 0.75f, 0.28f}; // x=diskHalfHeight, y=volOpticalDepth, z=volTurbulence, w=volStepSize
-    glm::ivec4 accelFlags{1, 1, 1, 0};               // x=earlyTermEnabled, y=leapfrogEnabled, z=occupancyGridEnabled, w=pad
+    glm::ivec4 accelFlags{1, 1, 1, 1};               // x=earlyTermEnabled, y=leapfrogEnabled, z=occupancyGridEnabled, w=diskRotationEnabled
     glm::vec4 accelParams{22.0f, 16.5f, 2.8f, 0.35f}; // x=leapfrogRadius, y=occBoxR, z=occBoxH, w=occMinCellSize
+    glm::vec4 timeParams{0.0f, 16.0f, 0.0f, 0.0f};   // x=diskTimeGeom, y=flowCycleGeom, z/w=pad
 };
-static_assert(sizeof(PhysicsUBO) == 128 && sizeof(PhysicsUBO) % 16 == 0);
+static_assert(sizeof(PhysicsUBO) == 144 && sizeof(PhysicsUBO) % 16 == 0);
 
 struct alignas(16) RayStatsGPU {
     std::uint32_t totalSteps = 0;
@@ -121,6 +122,7 @@ public:
     Texture2D& operator=(const Texture2D&) = delete;
 
     void createRgba32f(int width, int height, GLenum filter = GL_LINEAR, GLenum wrap = GL_CLAMP_TO_EDGE);
+    void createRgba16f(int width, int height, GLenum filter = GL_LINEAR, GLenum wrap = GL_CLAMP_TO_EDGE);
     void createFromRgba32fData(int width, int height, const float* data, GLenum filter = GL_LINEAR, GLenum wrap = GL_CLAMP_TO_EDGE);
     void clearZero() const;
     bool loadHdrEquirectangular(const std::string& path, std::string& outError);

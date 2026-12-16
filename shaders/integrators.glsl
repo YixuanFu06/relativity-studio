@@ -106,8 +106,8 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
     res.steps = 0u;
 
     float M = max(uMetricParams.x, 1e-4);
+    float scaleM = max(M, 1.0);
     float rs = 2.0 * M;
-    float escapeR = max(uMetricParams.z, length(camPos) + 5.0);
     int maxSteps = max(uMetricConfig.z, 1);
     bool adaptive = (uMetricConfig.y == 1);
     bool diskEnabled = (uMetricConfig.w != 0);
@@ -115,7 +115,8 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
     bool earlyTerm = (uAccelFlags.x != 0);
     bool leapfrog = (uAccelFlags.y != 0);
     bool occGrid = (uAccelFlags.z != 0);
-    float leapR = max(uAccelParams.x, max(uDiskParams.y + 2.0, 22.0 * M));
+    float leapR = max(uAccelParams.x, max(uDiskParams.y + 2.0 * scaleM, 22.0 * M));
+    float escapeR = max(max(uMetricParams.z * scaleM, leapR + 8.0 * scaleM), length(camPos) + 5.0 * scaleM);
 
     float r0 = length(camPos);
     if (r0 <= rs * 1.0005) {
@@ -132,10 +133,10 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
     vec3 pos = camPos;
     vec3 vel = vPar * ePhys + vPerp;
 
-    float fixedH = max(uSolverParams.x, 1e-4);
+    float fixedH = max(uSolverParams.x * scaleM, 1e-4);
     float tol = max(uSolverParams.y, 1e-7);
     float minH = max(uSolverParams.z, 1e-5);
-    float maxH = max(uSolverParams.w, minH);
+    float maxH = max(uSolverParams.w * scaleM, minH);
     bool recordedDiskG = false;
     float gWeightSum = 0.0;
     float gWeightedAccum = 0.0;
@@ -148,8 +149,8 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
             if (rCur <= leapR || dot(pos, vel) >= 0.0) break;
             float vmag = max(length(vel), 1e-6);
             vec3 vHat = vel / vmag;
-            float hLeap = clamp(0.45 * (rCur - leapR), 0.35, 2.5);
-            float maxSafe = max(0.35, (rCur - leapR) / max(-dot(pos / rCur, vHat), 0.25));
+            float hLeap = clamp(0.45 * (rCur - leapR), 0.35 * scaleM, 2.5 * scaleM);
+            float maxSafe = max(0.35 * scaleM, (rCur - leapR) / max(-dot(pos / rCur, vHat), 0.25));
             hLeap = min(hLeap, maxSafe);
 
             vec3 halfVel = vel + acc * (0.5 * hLeap);
@@ -170,78 +171,71 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
     vec3 dummyVel = vel;
 
     for (int i = stepCount; i < maxSteps; ++i) {
-        if (finished) {
-            if (!adaptive) {
-                rk4SchwarzschildStep(dummyPos, dummyVel, M, fixedH);
-            } else {
-                vec3 nextP = dummyPos;
-                vec3 nextV = dummyVel;
-                float err = 0.0;
-                cashKarpSchwarzschildStep(dummyPos, dummyVel, M, min(h, maxH), nextP, nextV, err);
-                dummyPos = normalize(nextP) * clamp(length(nextP), rs * 1.1, escapeR);
-                dummyVel = normalize(nextV);
+        if (!finished) {
+            float r = length(pos);
+            if (r <= rs * 1.0005) {
+                res.outcome = 1;
+                if (!recordedDiskG && gWeightSum <= 0.01) res.primaryG = 0.0;
+                res.steps = uint(i);
+                if (earlyTerm) return res;
+                finished = true;
+                dummyPos = normalize(pos) * (rs * 1.1);
+                dummyVel = normalize(vel);
+            } else if (r >= escapeR && dot(pos, vel) > 0.0) {
+                res.outcome = 0;
+                res.finalDir = normalize(vel);
+                res.steps = uint(i);
+                if (earlyTerm) return res;
+                finished = true;
+                dummyPos = normalize(pos) * escapeR;
+                dummyVel = normalize(vel);
+            } else if (earlyTerm && leapfrog && r >= leapR && dot(pos, normalize(vel)) >= 0.35 * r) {
+                res.outcome = 0;
+                res.finalDir = weakFieldAnalyticalExit(pos, vel, M, escapeR);
+                res.steps = uint(i + 1);
+                return res;
             }
-            res.steps = uint(i + 1);
-            continue;
-        }
-
-        float r = length(pos);
-        if (r <= rs * 1.0005) {
-            res.outcome = 1;
-            if (!recordedDiskG && gWeightSum <= 0.01) res.primaryG = 0.0;
-            res.steps = uint(i);
-            if (earlyTerm) return res;
-            finished = true;
-            dummyPos = normalize(pos) * (rs * 1.1);
-            dummyVel = normalize(vel);
-            res.steps = uint(i + 1);
-            continue;
-        }
-        if (r >= escapeR && dot(pos, vel) > 0.0) {
-            res.outcome = 0;
-            res.finalDir = normalize(vel);
-            res.steps = uint(i);
-            if (earlyTerm) return res;
-            finished = true;
-            dummyPos = normalize(pos) * escapeR;
-            dummyVel = normalize(vel);
-            res.steps = uint(i + 1);
-            continue;
-        }
-        if (earlyTerm && leapfrog && r >= leapR && dot(pos, normalize(vel)) >= 0.35 * r) {
-            res.outcome = 0;
-            res.finalDir = weakFieldAnalyticalExit(pos, vel, M, escapeR);
-            res.steps = uint(i + 1);
-            return res;
         }
 
         vec3 prevPos = pos;
+        vec3 stepP = finished ? dummyPos : pos;
+        vec3 stepV = finished ? dummyVel : vel;
+        float stepR = length(stepP);
 
         if (!adaptive) {
-            rk4SchwarzschildStep(pos, vel, M, fixedH);
+            float stepDt = fixedH * (finished ? 1.0 : clamp(stepR / (3.2 * M), 0.35, 3.2));
+            rk4SchwarzschildStep(stepP, stepV, M, stepDt);
         } else {
-            vec3 nextP = pos;
-            vec3 nextV = vel;
+            vec3 nextP = stepP;
+            vec3 nextV = stepV;
             float err = 0.0;
+            // [RESTORED-D1] Occupancy Grid stepCap + volumetricStepSize
             float stepCap = maxH;
-            if (volDisk) {
-                float volStep = volumetricStepSize();
-                if (occGrid) {
-                    float safeDist = queryOccupancySafeDist(pos);
-                    stepCap = (safeDist <= 1e-4) ? min(maxH, volStep) : min(maxH, max(volStep, safeDist));
-                } else if (r <= uAccelParams.y + 0.5) {
-                    stepCap = min(maxH, volStep);
+            if (!finished) {
+                if (volDisk) {
+                    float volStep = volumetricStepSize();
+                    if (occGrid) {
+                        float safeDist = queryOccupancySafeDist(stepP);
+                        stepCap = (safeDist <= 1e-4) ? min(maxH, volStep) : min(maxH, max(volStep, safeDist));
+                    } else if (stepR <= uAccelParams.y + 0.5) {
+                        stepCap = min(maxH, volStep);
+                    }
+                } else if (diskEnabled && abs(stepP.y) < 2.0 * scaleM && stepR < uDiskParams.y + 2.0 * scaleM) {
+                    stepCap = min(maxH, 0.45 * scaleM);
                 }
-            } else if (diskEnabled && abs(pos.y) < 2.0 && r < uDiskParams.y + 2.0) {
-                stepCap = min(maxH, 0.45);
+                h = min(h, stepCap);
             }
-            h = min(h, stepCap);
-            for (int attempt = 0; attempt < 5; ++attempt) {
-                cashKarpSchwarzschildStep(pos, vel, M, h, nextP, nextV, err);
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                cashKarpSchwarzschildStep(stepP, stepV, M, finished ? min(h, maxH) : h, nextP, nextV, err);
+                if (finished) {
+                    stepP = nextP;
+                    stepV = nextV;
+                    break;
+                }
                 float ratio = err / tol;
                 if (ratio <= 1.0 || h <= minH) {
-                    pos = nextP;
-                    vel = nextV;
+                    stepP = nextP;
+                    stepV = nextV;
                     float factor = (ratio > 1e-10) ? (0.9 * pow(ratio, -0.2)) : 2.0;
                     h = clamp(h * clamp(factor, 0.25, 2.2), minH, maxH);
                     break;
@@ -252,6 +246,23 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
         }
 
         res.steps = uint(i + 1);
+        if (finished) {
+            dummyPos = normalize(stepP) * clamp(length(stepP), rs * 1.1, escapeR);
+            dummyVel = normalize(stepV);
+            continue;
+        }
+        pos = stepP;
+        vel = stepV;
+
+        if (length(pos) <= rs * 1.0005) {
+            res.outcome = 1;
+            if (!recordedDiskG && gWeightSum <= 0.01) res.primaryG = 0.0;
+            if (earlyTerm) return res;
+            finished = true;
+            dummyPos = normalize(pos) * (rs * 1.1);
+            dummyVel = normalize(vel);
+            continue;
+        }
 
         if (volDisk) {
             vec3 midPos = 0.5 * (prevPos + pos);
@@ -281,7 +292,7 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
             float rDisk = length(crossPos.xz);
             float lzPhys = crossPos.x * vel.z - crossPos.z * vel.x;
             float gDisk = computeKeplerianRedshift(rDisk, M, 0.0, ePhys, lzPhys, gCam);
-            vec4 diskSample = shadePlanarDisk(crossPos, rDisk, uDiskParams.x, uDiskParams.y, uDiskParams.z, uDiskParams.w, gDisk);
+            vec4 diskSample = shadePlanarDisk(crossPos, rDisk, uDiskParams.x, uDiskParams.y, uDiskParams.z, uDiskParams.w, gDisk, M, 0.0);
             if (diskSample.a > 0.0) {
                 if (!recordedDiskG) {
                     res.primaryG = gDisk;
@@ -301,7 +312,8 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
     }
 
     if (!finished) {
-        res.outcome = (length(pos) <= rs * 1.25) ? 1 : 0;
+        float rExit = length(pos);
+        res.outcome = (rExit <= rs * 1.25 || rExit <= 3.15 * M) ? 1 : 0;
         if (res.outcome == 1 && !recordedDiskG) res.primaryG = 0.0;
         res.finalDir = normalize(vel);
     }
@@ -345,7 +357,8 @@ TraceResult traceWormhole(vec3 camPos, vec3 localSkyDir, float gCam) {
     res.steps = 0u;
 
     float b0 = max(uMetricParams.y, 1e-3);
-    float escapeR = max(uMetricParams.z, length(camPos) + 5.0);
+    float scaleB0 = max(b0 / 2.2, 1.0);
+    float escapeR = max(uMetricParams.z * scaleB0, length(camPos) + max(5.0, 2.5 * b0));
     int maxSteps = max(uMetricConfig.z, 1);
     bool adaptive = (uMetricConfig.y == 1);
 
@@ -359,11 +372,11 @@ TraceResult traceWormhole(vec3 camPos, vec3 localSkyDir, float gCam) {
     float b = sqrt(b0 * b0 + l0 * l0) * nt;
     vec3 s = vec3(l0, nr, 0.0);
 
-    float fixedH = max(uSolverParams.x, 1e-4);
+    float fixedH = max(uSolverParams.x * scaleB0, 1e-4);
     float tol = max(uSolverParams.y, 1e-7);
     float minH = max(uSolverParams.z, 1e-5);
-    float maxH = max(uSolverParams.w, minH);
-    float h = adaptive ? clamp(0.25, minH, maxH) : fixedH;
+    float maxH = max(uSolverParams.w * scaleB0, minH);
+    float h = adaptive ? clamp(0.25 * scaleB0, minH, maxH) : fixedH;
 
     for (int i = 0; i < maxSteps; ++i) {
         if (abs(s.x) >= escapeR && s.x * s.y > 0.0) {
@@ -492,7 +505,7 @@ void cashKarpKerrStep(KerrState s, KerrConstants c, float h, out KerrState out5,
     float dvr = abs(out5.vr - y4.vr) / max(1.0, abs(out5.vr));
     float du = length(out5.u - y4.u);
     float dw = length(out5.w - y4.w) / max(1.0, length(out5.w));
-    float dphi = abs(out5.phiDrag - y4.phiDrag);
+    float dphi = abs(out5.phiDrag - y4.phiDrag) / max(1.0, abs(out5.phiDrag));
     outRelErr = max(max(dr, dvr), max(du, max(dw, dphi)));
     reprojectKerrSphere(out5);
 }
@@ -507,10 +520,10 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
     res.steps = 0u;
 
     float M = max(uMetricParams.x, 1e-4);
-    float a = clamp(uMetricParams.w, -0.998 * M, 0.998 * M);
+    float scaleM = max(M, 1.0);
+    float a = clamp(uMetricParams.w, -0.995 * M, 0.995 * M);
     float rPlus = M + sqrt(max(M * M - a * a, 0.0));
     float rTrap = rPlus * (1.0005 + 0.004 * abs(a) / M);
-    float escapeR = max(uMetricParams.z, length(camPos) + 5.0);
     int maxSteps = max(uMetricConfig.z, 1);
     bool adaptive = (uMetricConfig.y == 1);
     bool diskEnabled = (uMetricConfig.w != 0);
@@ -518,7 +531,8 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
     bool earlyTerm = (uAccelFlags.x != 0);
     bool leapfrog = (uAccelFlags.y != 0);
     bool occGrid = (uAccelFlags.z != 0);
-    float leapR = max(uAccelParams.x, max(uDiskParams.y + 2.0, 22.0 * M));
+    float leapR = max(uAccelParams.x, max(uDiskParams.y + 2.0 * scaleM, 22.0 * M));
+    float escapeR = max(max(uMetricParams.z * scaleM, leapR + 8.0 * scaleM), length(camPos) + 5.0 * scaleM);
 
     KerrState s;
     KerrConstants c;
@@ -530,10 +544,10 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
         return res;
     }
 
-    float fixedH = max(uSolverParams.x, 1e-4);
+    float fixedH = max(uSolverParams.x * scaleM, 1e-4);
     float tol = max(uSolverParams.y, 1e-7);
     float minH = max(uSolverParams.z, 1e-5);
-    float maxH = max(uSolverParams.w, minH);
+    float maxH = max(uSolverParams.w * scaleM, minH);
     float h = adaptive ? clamp(0.10 * (s.r / M), minH, maxH) : fixedH;
     bool recordedDiskG = false;
     float gWeightSum = 0.0;
@@ -544,51 +558,33 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
     KerrState dummyState = s;
 
     for (int i = 0; i < maxSteps; ++i) {
-        if (finished) {
-            if (!adaptive) {
-                rk4KerrStep(dummyState, c, fixedH);
-            } else {
-                KerrState nextS = dummyState;
-                float err = 0.0;
-                cashKarpKerrStep(dummyState, c, min(h, maxH), nextS, err);
-                dummyState = nextS;
-            }
-            dummyState.r = clamp(dummyState.r, rPlus * 1.1, escapeR);
-            res.steps = uint(i + 1);
-            continue;
-        }
-
-        if (s.r <= rTrap) {
-            res.outcome = 1;
-            if (!recordedDiskG && gWeightSum <= 0.01) res.primaryG = 0.0;
-            res.steps = uint(i);
-            if (earlyTerm) return res;
-            finished = true;
-            dummyState = s;
-            dummyState.r = rPlus * 1.1;
-            res.steps = uint(i + 1);
-            continue;
-        }
-        if (s.r >= escapeR && s.vr > 0.0) {
-            KerrState d = kerrRhs(s, c);
-            res.outcome = 0;
-            res.finalDir = kerrCartesianDir(s, d, a);
-            res.steps = uint(i);
-            if (earlyTerm) return res;
-            finished = true;
-            dummyState = s;
-            dummyState.r = escapeR;
-            res.steps = uint(i + 1);
-            continue;
-        }
-        if (earlyTerm && leapfrog && s.r >= leapR && s.vr > 0.0) {
-            KerrState d = kerrRhs(s, c);
-            vec3 vOut = kerrCartesianDir(s, d, a);
-            if (dot(curPos, vOut) >= 0.35 * max(length(curPos), 1e-4)) {
+        if (!finished) {
+            if (s.r <= rTrap) {
+                res.outcome = 1;
+                if (!recordedDiskG && gWeightSum <= 0.01) res.primaryG = 0.0;
+                res.steps = uint(i);
+                if (earlyTerm) return res;
+                finished = true;
+                dummyState = s;
+                dummyState.r = rPlus * 1.1;
+            } else if (s.r >= escapeR && s.vr > 0.0) {
+                KerrState d = kerrRhs(s, c);
                 res.outcome = 0;
-                res.finalDir = weakFieldAnalyticalExit(curPos, vOut, M, escapeR);
-                res.steps = uint(i + 1);
-                return res;
+                res.finalDir = kerrCartesianDir(s, d, a);
+                res.steps = uint(i);
+                if (earlyTerm) return res;
+                finished = true;
+                dummyState = s;
+                dummyState.r = escapeR;
+            } else if (earlyTerm && leapfrog && s.r >= leapR && s.vr > 0.0) {
+                KerrState d = kerrRhs(s, c);
+                vec3 vOut = kerrCartesianDir(s, d, a);
+                if (dot(curPos, vOut) >= 0.35 * max(length(curPos), 1e-4)) {
+                    res.outcome = 0;
+                    res.finalDir = weakFieldAnalyticalExit(curPos, vOut, M, escapeR);
+                    res.steps = uint(i + 1);
+                    return res;
+                }
             }
         }
 
@@ -597,29 +593,39 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
         float prevPhiDrag = s.phiDrag;
         vec3 prevPos = curPos;
 
+        KerrState stepTarget = finished ? dummyState : s;
         if (!adaptive) {
-            rk4KerrStep(s, c, fixedH);
+            float stepDt = fixedH * (finished ? 1.0 : clamp(stepTarget.r / (3.2 * M), 0.35, 3.2));
+            rk4KerrStep(stepTarget, c, stepDt);
         } else {
-            KerrState nextS = s;
+            KerrState nextS = stepTarget;
             float err = 0.0;
+            // [RESTORED-D1] Occupancy Grid stepCap + volumetricStepSize
             float stepCap = maxH;
-            if (volDisk) {
-                float volStep = volumetricStepSize();
-                if (occGrid) {
-                    float safeDist = queryOccupancySafeDist(curPos);
-                    stepCap = (safeDist <= 1e-4) ? min(maxH, volStep) : min(maxH, max(volStep, safeDist));
-                } else if (s.r <= uAccelParams.y + 0.5) {
-                    stepCap = min(maxH, volStep);
+            if (!finished) {
+                if (volDisk) {
+                    float volStep = volumetricStepSize();
+                    if (occGrid) {
+                        float safeDist = queryOccupancySafeDist(curPos);
+                        stepCap = (safeDist <= 1e-4) ? min(maxH, volStep) : min(maxH, max(volStep, safeDist));
+                    } else if (stepTarget.r <= uAccelParams.y + 0.5) {
+                        stepCap = min(maxH, volStep);
+                    }
+                } else if (diskEnabled && abs(stepTarget.u.y) < 0.25 && stepTarget.r < uDiskParams.y + 2.0 * scaleM) {
+                    stepCap = min(maxH, 0.45 * scaleM);
                 }
-            } else if (diskEnabled && abs(s.u.y) < 0.25 && s.r < uDiskParams.y + 2.0) {
-                stepCap = min(maxH, 0.45);
+                h = min(h, stepCap);
             }
-            h = min(h, stepCap);
-            for (int attempt = 0; attempt < 8; ++attempt) {
-                cashKarpKerrStep(s, c, h, nextS, err);
+            int maxAttempts = finished ? 1 : 8;
+            for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+                cashKarpKerrStep(stepTarget, c, finished ? min(h, maxH) : h, nextS, err);
+                if (finished) {
+                    stepTarget = nextS;
+                    break;
+                }
                 float ratio = err / tol;
-                if (ratio <= 1.0 || h <= minH || attempt == 7) {
-                    s = nextS;
+                if (ratio <= 1.0 || h <= minH) {
+                    stepTarget = nextS;
                     float factor = (ratio > 1e-10) ? (0.9 * pow(ratio, -0.2)) : 2.0;
                     h = clamp(h * clamp(factor, 0.25, 2.2), minH, maxH);
                     break;
@@ -630,6 +636,23 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
         }
 
         res.steps = uint(i + 1);
+        if (finished) {
+            dummyState = stepTarget;
+            dummyState.r = clamp(dummyState.r, rPlus * 1.1, escapeR);
+            continue;
+        }
+        s = stepTarget;
+
+        // Trap immediately if the step crossed into the horizon (or inward just outside r+) before evaluating disk
+        if (s.r <= rTrap || (s.r <= rPlus * 1.008 && s.vr < 0.0)) {
+            res.outcome = 1;
+            if (!recordedDiskG && gWeightSum <= 0.01) res.primaryG = 0.0;
+            if (earlyTerm) return res;
+            finished = true;
+            dummyState = s;
+            dummyState.r = rPlus * 1.1;
+            continue;
+        }
         curPos = kerrStateToCartesian(s.r, s.u, s.phiDrag, a);
 
         if (volDisk) {
@@ -662,7 +685,7 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
             float phiHit = mix(prevPhiDrag, s.phiDrag, t);
             vec3 crossPos = kerrStateToCartesian(rHit, uHit, phiHit, a);
             float gDisk = computeKeplerianRedshift(rHit, M, a, c.E, c.Lz, gCam);
-            vec4 diskSample = shadePlanarDisk(crossPos, rHit, uDiskParams.x, uDiskParams.y, uDiskParams.z, uDiskParams.w, gDisk);
+            vec4 diskSample = shadePlanarDisk(crossPos, rHit, uDiskParams.x, uDiskParams.y, uDiskParams.z, uDiskParams.w, gDisk, M, a);
             if (diskSample.a > 0.0) {
                 if (!recordedDiskG) {
                     res.primaryG = gDisk;
@@ -681,7 +704,7 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
     }
 
     if (!finished) {
-        res.outcome = (s.r <= rPlus * 1.25) ? 1 : 0;
+        res.outcome = (s.r <= rPlus * 1.25 || (s.r < 2.4 * M && s.vr < 0.0)) ? 1 : 0;
         if (res.outcome == 1 && !recordedDiskG) res.primaryG = 0.0;
         KerrState d = kerrRhs(s, c);
         res.finalDir = kerrCartesianDir(s, d, a);

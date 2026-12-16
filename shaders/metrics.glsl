@@ -152,10 +152,16 @@ KerrState kerrRhs(KerrState s, KerrConstants c) {
     return KerrState(s.vr / Sigma, dvr, s.w / Sigma, dw, dPhiDrag);
 }
 
+float computeKeplerianOmega(float r, float M, float a) {
+    float sqrtM = sqrt(max(M, 1e-6));
+    float r32 = pow(max(r, 1e-4), 1.5);
+    return sqrtM / max(r32 + a * sqrtM, 1e-5);
+}
+
 float computeKeplerianRedshift(float r, float M, float a, float E_phys, float Lz_phys, float gCam) {
     float sqrtM = sqrt(max(M, 1e-6));
     float r32 = pow(max(r, 1e-4), 1.5);
-    float omegaK = sqrtM / max(r32 + a * sqrtM, 1e-5);
+    float omegaK = computeKeplerianOmega(r, M, a);
     float sqrtMOverR3 = sqrtM / max(r32, 1e-5);
     float denomUt = sqrt(max(1.0 - 3.0 * M / r + 2.0 * a * sqrtMOverR3, 0.05));
     float ut = (1.0 + a * sqrtMOverR3) / denomUt;
