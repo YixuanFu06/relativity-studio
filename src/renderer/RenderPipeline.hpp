@@ -77,7 +77,7 @@ struct RenderConfig {
     float diskBrightness = 2.2f;
     bool diskRotationEnabled = true;
     float diskTime = 0.0f;       // Dynamical time tau (units of M/c^3)
-    float diskTimeScale = 1.0f;  // Interactive playback rate (tau per second)
+    float diskTimeScale = 3.0f;  // Interactive playback rate (tau per second)
     float diskFlowCycle = 16.0f; // Dual-phase shear loop cycle (units of M/c^3)
 
     // Relativistic Radiative Transfer, Spectral & Kinematics (Milestone 3)

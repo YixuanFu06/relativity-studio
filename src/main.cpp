@@ -63,7 +63,7 @@ constexpr float kTauPerDensity = 0.72f;
 void applyShowcaseCamera(rs::Camera& cam) {
     cam.reset();
     cam.setOrbitDistance(11.5f);
-    cam.setFovDegrees(48.0f);
+    cam.setFovDegrees(90.0f);
     // Match Web showcase camera angle: yaw=0.22 rad, pitch=0.16 rad above equator
     cam.processMouseDrag(-12.605f / 0.15f, 1.167f / 0.15f);
 }
@@ -93,7 +93,7 @@ void configureShowcaseScene(rs::RenderPipeline& pipeline,
     cfgInit.beamingEnabled = true;
     cfgInit.spectralMode = static_cast<int>(rs::SpectralMode::SpectralLUT);
     cfgInit.diskRotationEnabled = true;
-    cfgInit.diskTimeScale = 1.0f;
+    cfgInit.diskTimeScale = 3.0f;
     cfgInit.skyboxMode = 0; // Crisp resolution-independent Procedural GLSL Skybox
     cfgInit.gridOpacity = 0.05f;
     cfgInit.exposure = 1.25f;
