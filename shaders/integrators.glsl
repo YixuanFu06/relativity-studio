@@ -96,6 +96,34 @@ vec3 weakFieldAnalyticalExit(vec3 pos, vec3 vel, float M, float escapeR) {
     return normalize(vel + dvPerp + dvPar);
 }
 
+void leapfrogToStrongField(inout vec3 pos,
+                           inout vec3 vel,
+                           float M,
+                           float scaleM,
+                           float leapR,
+                           int maxSteps,
+                           inout int stepCount) {
+    vec3 acc = schwarzschildAccel(pos, vel, M);
+    for (int k = 0; k < 64 && stepCount < maxSteps; ++k) {
+        float rCur = length(pos);
+        if (rCur <= leapR || dot(pos, vel) >= 0.0) break;
+        float vmag = max(length(vel), 1e-6);
+        vec3 vHat = vel / vmag;
+        float hMaxLeap = max(2.5 * scaleM, 0.08 * rCur);
+        float hLeap = clamp(0.45 * (rCur - leapR), 0.35 * scaleM, hMaxLeap);
+        float maxSafe = max(0.35 * scaleM, (rCur - leapR) / max(-dot(pos / rCur, vHat), 0.25));
+        hLeap = min(hLeap, maxSafe);
+
+        vec3 halfVel = vel + acc * (0.5 * hLeap);
+        vec3 nextPos = pos + halfVel * hLeap;
+        if (length(nextPos) < leapR * 0.96) break;
+        pos = nextPos;
+        acc = schwarzschildAccel(pos, halfVel, M);
+        vel = halfVel + acc * (0.5 * hLeap);
+        ++stepCount;
+    }
+}
+
 TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
     TraceResult res;
     res.outcome = 0;
@@ -143,25 +171,8 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
 
     int stepCount = 0;
     if (leapfrog && r0 > leapR && dot(pos, vel) < 0.0) {
-        vec3 acc = schwarzschildAccel(pos, vel, M);
-        for (int k = 0; k < 64 && stepCount < maxSteps; ++k) {
-            float rCur = length(pos);
-            if (rCur <= leapR || dot(pos, vel) >= 0.0) break;
-            float vmag = max(length(vel), 1e-6);
-            vec3 vHat = vel / vmag;
-            float hLeap = clamp(0.45 * (rCur - leapR), 0.35 * scaleM, 2.5 * scaleM);
-            float maxSafe = max(0.35 * scaleM, (rCur - leapR) / max(-dot(pos / rCur, vHat), 0.25));
-            hLeap = min(hLeap, maxSafe);
-
-            vec3 halfVel = vel + acc * (0.5 * hLeap);
-            vec3 nextPos = pos + halfVel * hLeap;
-            if (length(nextPos) < leapR * 0.96) break;
-            pos = nextPos;
-            acc = schwarzschildAccel(pos, halfVel, M);
-            vel = halfVel + acc * (0.5 * hLeap);
-            ++stepCount;
-            res.steps = uint(stepCount);
-        }
+        leapfrogToStrongField(pos, vel, M, scaleM, leapR, maxSteps, stepCount);
+        res.steps = uint(stepCount);
     }
 
     float rCurInit = length(pos);
@@ -534,9 +545,52 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
     float leapR = max(uAccelParams.x, max(uDiskParams.y + 2.0 * scaleM, 22.0 * M));
     float escapeR = max(max(uMetricParams.z * scaleM, leapR + 8.0 * scaleM), length(camPos) + 5.0 * scaleM);
 
+    vec3 startPos = camPos;
+    vec3 startLocalDir = localZamoDir;
+    int stepCount = 0;
+    float r0 = length(camPos);
+    float rs = 2.0 * M;
+
+    if (r0 <= rTrap) {
+        res.outcome = 1;
+        res.primaryG = 0.0;
+        return res;
+    }
+
+    if (leapfrog && r0 > leapR) {
+        vec3 er0 = camPos / r0;
+        vec3 vPar0 = er0 * dot(localZamoDir, er0);
+        vec3 vPerp0 = localZamoDir - vPar0;
+        float ePhys0 = sqrt(max(1.0 - rs / r0, 1e-6));
+        vec3 lfPos = camPos;
+        vec3 lfVel = vPar0 * ePhys0 + vPerp0;
+
+        if (dot(lfPos, lfVel) < 0.0) {
+            leapfrogToStrongField(lfPos, lfVel, M, scaleM, leapR, maxSteps, stepCount);
+            res.steps = uint(stepCount);
+        }
+
+        float rAfter = length(lfPos);
+        if (earlyTerm && rAfter > leapR && dot(lfPos, lfVel) >= 0.0) {
+            res.outcome = 0;
+            res.finalDir = weakFieldAnalyticalExit(lfPos, lfVel, M, escapeR);
+            res.steps = uint(stepCount + 1);
+            return res;
+        }
+
+        if (stepCount > 0) {
+            vec3 erL = lfPos / max(rAfter, 1e-4);
+            float ePhysL = sqrt(max(1.0 - rs / max(rAfter, rs * 1.01), 1e-6));
+            vec3 vParL = erL * dot(lfVel, erL);
+            vec3 vPerpL = lfVel - vParL;
+            startPos = lfPos;
+            startLocalDir = normalize(vParL / ePhysL + vPerpL);
+        }
+    }
+
     KerrState s;
     KerrConstants c;
-    initKerrRay(camPos, localZamoDir, M, a, s, c);
+    initKerrRay(startPos, startLocalDir, M, a, s, c);
 
     if (s.r <= rTrap) {
         res.outcome = 1;
@@ -557,7 +611,7 @@ TraceResult traceKerr(vec3 camPos, vec3 localZamoDir, float gCam) {
     bool finished = false;
     KerrState dummyState = s;
 
-    for (int i = 0; i < maxSteps; ++i) {
+    for (int i = stepCount; i < maxSteps; ++i) {
         if (!finished) {
             if (s.r <= rTrap) {
                 res.outcome = 1;
