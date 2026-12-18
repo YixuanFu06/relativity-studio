@@ -358,6 +358,15 @@ void cashKarpWormholeStep(vec3 s, float b, float b0, float h, out vec3 out5, out
     outRelErr = max(dl, max(dvl, dphi));
 }
 
+vec3 wormholeExitDir(vec3 s, float b, float b0, vec3 e1, vec3 e2) {
+    float tailPhi = (s.x * s.y > 0.0)
+        ? atan(b / sqrt(b0 * b0 + s.x * s.x), abs(s.y))
+        : 0.0;
+    float finalPhi = s.z + tailPhi;
+    vec3 u = e1 * cos(finalPhi) + e2 * sin(finalPhi);
+    return normalize((s.x >= 0.0) ? u : -u);
+}
+
 TraceResult traceWormhole(vec3 camPos, vec3 localSkyDir, float gCam) {
     TraceResult res;
     res.outcome = 0;
@@ -391,27 +400,27 @@ TraceResult traceWormhole(vec3 camPos, vec3 localSkyDir, float gCam) {
 
     for (int i = 0; i < maxSteps; ++i) {
         if (abs(s.x) >= escapeR && s.x * s.y > 0.0) {
-            float tailPhi = b / abs(s.x);
-            float finalPhi = s.z + tailPhi;
-            vec3 u = e1 * cos(finalPhi) + e2 * sin(finalPhi);
             res.outcome = (s.x >= 0.0) ? 0 : 2;
-            res.finalDir = normalize((s.x >= 0.0) ? u : -u);
+            res.finalDir = wormholeExitDir(s, b, b0, e1, e2);
             res.steps = uint(i);
             return res;
         }
 
         if (!adaptive) {
-            s = rk4WormholeStep(s, b, b0, fixedH);
+            float effFixedH = fixedH * clamp(abs(s.x) / (10.0 * b0), 1.0, 12.0);
+            s = rk4WormholeStep(s, b, b0, effFixedH);
         } else {
             vec3 nextS = s;
             float err = 0.0;
+            float effMaxH = max(maxH, 0.12 * abs(s.x));
+            h = min(h, effMaxH);
             for (int attempt = 0; attempt < 5; ++attempt) {
                 cashKarpWormholeStep(s, b, b0, h, nextS, err);
                 float ratio = err / tol;
                 if (ratio <= 1.0 || h <= minH) {
                     s = nextS;
                     float factor = (ratio > 1e-10) ? (0.9 * pow(ratio, -0.2)) : 2.0;
-                    h = clamp(h * clamp(factor, 0.25, 2.2), minH, maxH);
+                    h = clamp(h * clamp(factor, 0.25, 2.2), minH, effMaxH);
                     break;
                 }
                 float shrink = max(0.2, 0.9 * pow(ratio, -0.25));
@@ -421,9 +430,8 @@ TraceResult traceWormhole(vec3 camPos, vec3 localSkyDir, float gCam) {
         res.steps = uint(i + 1);
     }
 
-    vec3 u = e1 * cos(s.z) + e2 * sin(s.z);
     res.outcome = (s.x >= 0.0) ? 0 : 2;
-    res.finalDir = normalize((s.x >= 0.0) ? u : -u);
+    res.finalDir = wormholeExitDir(s, b, b0, e1, e2);
     return res;
 }
 
