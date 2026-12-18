@@ -95,7 +95,7 @@ void configureShowcaseScene(rs::RenderPipeline& pipeline,
     cfgInit.diskRotationEnabled = true;
     cfgInit.diskTimeScale = 1.0f;
     cfgInit.skyboxMode = 0; // Crisp resolution-independent Procedural GLSL Skybox
-    cfgInit.gridOpacity = 0.18f;
+    cfgInit.gridOpacity = 0.05f;
     cfgInit.exposure = 1.25f;
     cfgInit.bloomEnabled = true;
     cfgInit.bloomStrength = 0.12f;
@@ -637,6 +637,18 @@ int main(int argc, char** argv) {
     float interactiveDiskDensity = 1.35f;
     configureShowcaseScene(pipeline, camera, rs::RuntimePreset::DevIGPU, interactiveDiskDensity);
 
+    const std::filesystem::path customStarMap = assetDir / "universe_a.hdr";
+    std::filesystem::path initialHdrPath = assetDir / "default_skybox.hdr";
+    if (std::filesystem::exists(customStarMap)) {
+        std::string skyErr;
+        if (pipeline.loadSkyboxHdr(customStarMap.string(), skyErr)) {
+            pipeline.config().starIntensity = 2.8f;
+            initialHdrPath = customStarMap;
+        } else {
+            std::cerr << "[WARN] Failed loading custom skybox: " << skyErr << "\n";
+        }
+    }
+
     bool showUi = true;
     bool prevF1 = false;
     bool prevR = false;
@@ -652,7 +664,7 @@ int main(int argc, char** argv) {
 
     char hdrPathBuf[512] = "";
     char exportMsg[256] = "";
-    std::snprintf(hdrPathBuf, sizeof(hdrPathBuf), "%s", (assetDir / "default_skybox.hdr").string().c_str());
+    std::snprintf(hdrPathBuf, sizeof(hdrPathBuf), "%s", initialHdrPath.string().c_str());
 
     double smoothFps = 0.0;
     double smoothFrameMs = 0.0;
@@ -1039,7 +1051,7 @@ int main(int argc, char** argv) {
                     }
                     ImGui::TextWrapped("Active Skybox: %s", pipeline.skyboxLabel().c_str());
 
-                    ImGui::SliderFloat("Star / Skybox Intensity", &cfg.starIntensity, 0.1f, 5.0f);
+                    ImGui::SliderFloat("Star / Skybox Intensity", &cfg.starIntensity, 0.1f, 15.0f);
                     ImGui::Combo("Tone Mapping", &cfg.toneMapMode, "Linear Clamped\0ACES Filmic\0");
                     if (cfg.bloomEnabled) {
                         ImGui::SliderFloat("Bloom Threshold", &cfg.bloomThreshold, 0.2f, 4.0f, "%.2f");
