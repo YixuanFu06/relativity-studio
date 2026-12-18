@@ -104,6 +104,23 @@ void configureShowcaseScene(rs::RenderPipeline& pipeline,
     cfgInit.bloomRadius = 0.60f;
 }
 
+std::filesystem::path loadPreferredShowcaseSkybox(rs::RenderPipeline& pipeline,
+                                                  const std::filesystem::path& assetDir,
+                                                  float starIntensity = 2.8f) {
+    const std::filesystem::path customStarMap = assetDir / "universe_a.hdr";
+    std::filesystem::path resolved = assetDir / "default_skybox.hdr";
+    if (std::filesystem::exists(customStarMap)) {
+        std::string skyErr;
+        if (pipeline.loadSkyboxHdr(customStarMap.string(), skyErr)) {
+            pipeline.config().starIntensity = starIntensity;
+            resolved = customStarMap;
+        } else {
+            std::cerr << "[WARN] Failed loading custom skybox: " << skyErr << "\n";
+        }
+    }
+    return resolved;
+}
+
 bool runSmokeTest(rs::RenderPipeline& pipeline, rs::Camera& camera) {
     using rs::physics::Vec3;
     auto ray = rs::physics::initPrimaryRay<double>(
@@ -344,12 +361,14 @@ bool runMilestone1Verification(GLFWwindow* window, rs::RenderPipeline& pipeline,
 
 bool runExportSequencesCli(rs::RenderPipeline& pipeline,
                            rs::Camera& camera,
+                           const std::filesystem::path& assetDir,
                            int frames,
                            int spp,
                            int width,
                            int height,
                            const std::string& presetArg) {
     configureShowcaseScene(pipeline, camera, rs::RuntimePreset::OfflineHQ);
+    loadPreferredShowcaseSkybox(pipeline, assetDir);
 
     const std::filesystem::path exportsDir = std::filesystem::current_path() / "exports";
     std::filesystem::create_directories(exportsDir);
@@ -579,7 +598,7 @@ int main(int argc, char** argv) {
         exitCode = ok ? 0 : 1;
     } else if (exportSequences) {
         pipeline.setCollectStats(false);
-        bool ok = runExportSequencesCli(pipeline, camera, seqFramesCli, seqSppCli,
+        bool ok = runExportSequencesCli(pipeline, camera, assetDir, seqFramesCli, seqSppCli,
                                         seqWidthCli, seqHeightCli, seqPresetCli);
         exitCode = ok ? 0 : 1;
     } else {
@@ -636,18 +655,7 @@ int main(int argc, char** argv) {
 
     float interactiveDiskDensity = 1.35f;
     configureShowcaseScene(pipeline, camera, rs::RuntimePreset::DevIGPU, interactiveDiskDensity);
-
-    const std::filesystem::path customStarMap = assetDir / "universe_a.hdr";
-    std::filesystem::path initialHdrPath = assetDir / "default_skybox.hdr";
-    if (std::filesystem::exists(customStarMap)) {
-        std::string skyErr;
-        if (pipeline.loadSkyboxHdr(customStarMap.string(), skyErr)) {
-            pipeline.config().starIntensity = 2.8f;
-            initialHdrPath = customStarMap;
-        } else {
-            std::cerr << "[WARN] Failed loading custom skybox: " << skyErr << "\n";
-        }
-    }
+    const std::filesystem::path initialHdrPath = loadPreferredShowcaseSkybox(pipeline, assetDir);
 
     bool showUi = true;
     bool prevF1 = false;
