@@ -89,8 +89,10 @@ void initKerrRay(vec3 camPos, vec3 localZamoDir, float M, float a,
     float r0, mu0, phi0;
     cartesianToKerr(camPos, a, r0, mu0, phi0);
     float sinTheta = sqrt(max(1.0 - mu0 * mu0, 0.0));
-    float cosPhi = cos(phi0);
-    float sinPhi = sin(phi0);
+    // Compute azimuthal basis algebraically instead of cos/sin(atan(-z, x)) to avoid GPU atan2 octant discontinuities on per-pixel leapfrog entry positions
+    float rhoXZ = length(camPos.xz);
+    float cosPhi = (rhoXZ > 1e-7) ? (camPos.x / rhoXZ) : 1.0;
+    float sinPhi = (rhoXZ > 1e-7) ? (-camPos.z / rhoXZ) : 0.0;
 
     vec3 er     = vec3(sinTheta * cosPhi, mu0, -sinTheta * sinPhi);
     vec3 etheta = vec3(mu0 * cosPhi, -sinTheta, -mu0 * sinPhi);
