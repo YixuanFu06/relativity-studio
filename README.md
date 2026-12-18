@@ -8,11 +8,11 @@
 
 ### Kerr Spinning Black Hole ($a/M = 0.99$, Volumetric Disk & Relativistic Beaming)
 
-https://github.com/user-attachments/assets/be30f743-d5f5-465e-b60d-17318efd5693
+https://github.com/user-attachments/assets/13196577-5ab0-47e5-a155-4c0ba23777cb
 
 ### Morris-Thorne Traversable Wormhole (Dual-Universe 4K HDR Lensing)
 
-https://github.com/user-attachments/assets/c0d0c0f9-55bf-4d41-ba22-278f38227966
+https://github.com/user-attachments/assets/3853e4ef-82a6-4cc9-bc84-6cee0bfa2925
 
 ---
 
