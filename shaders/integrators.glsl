@@ -213,27 +213,30 @@ TraceResult traceSchwarzschild(vec3 camPos, vec3 localSkyDir, float gCam) {
         vec3 stepV = finished ? dummyVel : vel;
         float stepR = length(stepP);
 
+        // Shared near-disk / volumetric step cap for both fixed RK4 and adaptive Cash-Karp
+        float stepCap = maxH;
+        if (!finished) {
+            if (volDisk) {
+                float volStep = volumetricStepSize();
+                if (occGrid) {
+                    float safeDist = queryOccupancySafeDist(stepP);
+                    stepCap = (safeDist <= 1e-4) ? min(maxH, volStep) : min(maxH, max(volStep, safeDist));
+                } else if (stepR <= uAccelParams.y + 0.5) {
+                    stepCap = min(maxH, volStep);
+                }
+            } else if (diskEnabled && abs(stepP.y) < 2.0 * scaleM && stepR < uDiskParams.y + 2.0 * scaleM) {
+                stepCap = min(maxH, 0.45 * scaleM);
+            }
+        }
+
         if (!adaptive) {
-            float stepDt = fixedH * (finished ? 1.0 : clamp(stepR / (3.2 * M), 0.35, 3.2));
+            float stepDt = finished ? fixedH : min(fixedH, stepCap);
             rk4SchwarzschildStep(stepP, stepV, M, stepDt);
         } else {
             vec3 nextP = stepP;
             vec3 nextV = stepV;
             float err = 0.0;
-            // [RESTORED-D1] Occupancy Grid stepCap + volumetricStepSize
-            float stepCap = maxH;
             if (!finished) {
-                if (volDisk) {
-                    float volStep = volumetricStepSize();
-                    if (occGrid) {
-                        float safeDist = queryOccupancySafeDist(stepP);
-                        stepCap = (safeDist <= 1e-4) ? min(maxH, volStep) : min(maxH, max(volStep, safeDist));
-                    } else if (stepR <= uAccelParams.y + 0.5) {
-                        stepCap = min(maxH, volStep);
-                    }
-                } else if (diskEnabled && abs(stepP.y) < 2.0 * scaleM && stepR < uDiskParams.y + 2.0 * scaleM) {
-                    stepCap = min(maxH, 0.45 * scaleM);
-                }
                 h = min(h, stepCap);
             }
             for (int attempt = 0; attempt < 8; ++attempt) {
